@@ -9,6 +9,7 @@ use codex_api::ApiError;
 use codex_api::AuthError;
 use codex_api::AuthProvider;
 use codex_api::Compression;
+use codex_api::ConverseClient;
 use codex_api::Provider;
 use codex_api::ResponsesApiRequest;
 use codex_api::ResponsesClient;
@@ -515,6 +516,50 @@ fn sampling_request(input: Vec<ResponseItem>) -> ResponsesApiRequest {
         client_metadata: None,
         access_programs: None,
     }
+}
+
+#[tokio::test]
+async fn converse_client_sends_native_bedrock_request() -> Result<()> {
+    let state = RecordingState::default();
+    let mut endpoint = provider("bedrock");
+    endpoint.base_url = "https://bedrock-runtime.eu-west-2.amazonaws.com/openai/v1".to_string();
+    let endpoint = codex_api::converse_provider(endpoint)?;
+    let client = ConverseClient::new(
+        RecordingTransport::new(state.clone()),
+        endpoint,
+        Arc::new(NoAuth),
+    );
+    let mut request = sampling_request(vec![
+        serde_json::from_value(
+            serde_json::json!({"type":"additional_tools", "role":"developer", "tools":[
+                {"type":"namespace", "name":"functions", "tools":[{"type":"function", "name":"read_file", "parameters":{"type":"object"}}]}
+            ]}),
+        )?,
+        serde_json::from_value(serde_json::json!({
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]
+        }))?,
+    ]);
+    request.model = "eu.anthropic.claude-sonnet-5-5".to_string();
+    let _stream = client
+        .stream_request_with_observer(request, ResponsesOptions::default(), |_| {})
+        .await?;
+    let requests = state.take_stream_requests();
+    assert_path_ends_with(
+        &requests,
+        "/model/eu.anthropic.claude-sonnet-5-5/converse-stream",
+    );
+    assert_eq!(
+        requests[0].headers.get(http::header::ACCEPT).unwrap(),
+        "application/vnd.amazon.eventstream"
+    );
+    let body: Value = serde_json::from_slice(request_body_bytes(&requests[0]))?;
+    assert_eq!(body["messages"][0]["content"][0]["text"], "hello");
+    assert_eq!(
+        body["toolConfig"]["tools"][0]["toolSpec"]["name"],
+        "functions__read_file"
+    );
+    assert!(body.get("model").is_none());
+    Ok(())
 }
 
 #[tokio::test]

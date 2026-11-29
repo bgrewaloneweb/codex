@@ -61,6 +61,7 @@ fn runtime_catalog_includes_supported_cross_region_models_in_priority_order() {
                 "Claude Sonnet 5.5 (EU)",
                 21
             ),
+            ("eu.anthropic.claude-opus-5-5", "Claude Opus 5.5 (EU)", 22),
         ]
     );
 }
@@ -203,6 +204,7 @@ fn runtime_catalog_disables_web_search_without_overriding_review_models() {
             ),
             ("global.xai.grok-4.7", None, false, None,),
             ("eu.anthropic.claude-sonnet-5-5", None, false, None),
+            ("eu.anthropic.claude-opus-5-5", None, false, None),
         ]
     );
 }
@@ -235,7 +237,7 @@ fn runtime_catalog_includes_grok_4_7() {
 }
 
 #[test]
-fn claude_sonnet_uses_converse() {
+fn claude_models_use_converse() {
     let catalog = static_runtime_model_catalog();
 
     let sonnet: &codex_protocol::openai_models::ModelInfo = catalog
@@ -246,6 +248,15 @@ fn claude_sonnet_uses_converse() {
 
     assert_eq!(
         sonnet.wire_api,
+        Some(codex_protocol::openai_models::WireApi::Converse)
+    );
+    let opus = catalog
+        .models
+        .iter()
+        .find(|model| model.slug == "eu.anthropic.claude-opus-5-5")
+        .expect("Claude Opus should appear in the runtime catalog");
+    assert_eq!(
+        opus.wire_api,
         Some(codex_protocol::openai_models::WireApi::Converse)
     );
 }

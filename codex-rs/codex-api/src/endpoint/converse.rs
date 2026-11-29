@@ -1,15 +1,761 @@
+use aws_smithy_eventstream::frame::DecodedFrame;
+use aws_smithy_eventstream::frame::MessageFrameDecoder;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::BytesMut;
+use codex_client::EncodedJsonBody;
+use codex_client::HttpTransport;
+use codex_client::RequestTelemetry;
+use codex_client::StreamResponse;
+use futures::StreamExt;
+use http::HeaderValue;
+use http::Method;
 use serde_json::Value;
 use serde_json::json;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::TokenUsage;
+
+use crate::Provider;
+use crate::ResponseEvent;
+use crate::ResponseStream;
+use crate::ResponsesApiRequest;
+use crate::ResponsesOptions;
+use crate::SharedAuthProvider;
+use crate::endpoint::session::EndpointSession;
+use crate::error::ApiError;
+
+const BEDROCK_REASONING_PREFIX: &str = "bedrock-converse-reasoning:";
+
+/// Construct the native Runtime endpoint from its OpenAI-compatible base URL.
+pub fn converse_provider(mut provider: Provider) -> Result<Provider, ApiError> {
+    let base = provider.base_url.trim_end_matches('/');
+    let root = base
+        .strip_suffix("/openai/v1")
+        .ok_or_else(|| ApiError::InvalidRequest {
+            message: "Bedrock Converse requires a Runtime base URL ending in /openai/v1"
+                .to_string(),
+        })?;
+    let url = url::Url::parse(root).map_err(|_| ApiError::InvalidRequest {
+        message: "invalid Bedrock Runtime base URL".to_string(),
+    })?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(ApiError::InvalidRequest {
+            message: "invalid Bedrock Runtime base URL".to_string(),
+        });
+    }
+    provider.base_url = root.to_string();
+    Ok(provider)
+}
+
+/// Encode the model identifier as one URL path segment, including for ARNs.
+pub fn converse_request_path(model: &str) -> Result<String, ApiError> {
+    if model.is_empty() {
+        return Err(ApiError::InvalidRequest {
+            message: "Converse model ID is empty".to_string(),
+        });
+    }
+    let mut url =
+        url::Url::parse("http://localhost").map_err(|error| ApiError::Stream(error.to_string()))?;
+    url.path_segments_mut()
+        .map_err(|_| ApiError::Stream("cannot construct Converse path".to_string()))?
+        .clear()
+        .push("model")
+        .push(model)
+        .push("converse-stream");
+    Ok(url.path().to_string())
+}
+
+/// Sends Bedrock ConverseStream requests using the existing signed HTTP transport.
+pub struct ConverseClient<T: HttpTransport> {
+    session: EndpointSession<T>,
+}
+
+impl<T: HttpTransport> ConverseClient<T> {
+    pub fn new(transport: T, provider: Provider, auth: SharedAuthProvider) -> Self {
+        Self {
+            session: EndpointSession::new(transport, provider, auth),
+        }
+    }
+
+    pub fn with_telemetry(mut self, telemetry: Option<Arc<dyn RequestTelemetry>>) -> Self {
+        self.session = self.session.with_request_telemetry(telemetry);
+        self
+    }
+
+    pub async fn stream_request_with_observer(
+        &self,
+        request: ResponsesApiRequest,
+        options: ResponsesOptions,
+        on_encoded: impl FnOnce(&bytes::Bytes),
+    ) -> Result<ResponseStream, ApiError> {
+        let mut tools: Vec<Value> = match request.tools.as_ref() {
+            Some(tools) => serde_json::from_str(tools.as_raw_value().get()).map_err(|error| {
+                ApiError::InvalidRequest {
+                    message: format!("invalid tool definitions: {error}"),
+                }
+            })?,
+            None => Vec::new(),
+        };
+        let mut input = Vec::with_capacity(request.input.len());
+        for item in &request.input {
+            if let ResponseItem::AdditionalTools {
+                role,
+                tools: additional,
+                ..
+            } = item
+            {
+                if role != "developer" {
+                    return Err(ApiError::InvalidRequest {
+                        message: "unsupported additional tools role".to_string(),
+                    });
+                }
+                tools.extend(additional.iter().cloned());
+            } else {
+                input.push(item.clone());
+            }
+        }
+        let tool_map = tool_map(&tools).map_err(|message| ApiError::InvalidRequest { message })?;
+        let (mut body, model) = build_request("", &request.model, &input, &tools)
+            .map_err(|message| ApiError::InvalidRequest { message })?;
+        if let Some(effort) = request
+            .reasoning
+            .as_ref()
+            .and_then(|reasoning| reasoning.effort.as_ref())
+        {
+            match effort.as_str() {
+                "none" => return Err(ApiError::InvalidRequest { message: "Claude 5.5 uses adaptive reasoning and does not support reasoning effort 'none'".to_string() }),
+                "low" | "medium" | "high" | "xhigh" | "max" => {
+                    body["additionalModelRequestFields"] = json!({"output_config": {"effort": effort.as_str()}});
+                }
+                _ => return Err(ApiError::InvalidRequest { message: format!("unsupported Claude reasoning effort: {effort}") }),
+            }
+        }
+        if let Some(format) = request.text.as_ref().and_then(|text| text.format.as_ref()) {
+            body["outputConfig"] = json!({"textFormat": {"type": "json_schema", "structure": {"jsonSchema": {
+                "name": format.name, "schema": format.schema.to_string()
+            }}}});
+        }
+        let path = converse_request_path(model)?;
+        let encoded = EncodedJsonBody::encode(&body).map_err(|error| ApiError::InvalidRequest {
+            message: error.to_string(),
+        })?;
+        on_encoded(encoded.shared_bytes());
+        let response = self
+            .session
+            .stream_encoded_json_with(
+                Method::POST,
+                &path,
+                options.extra_headers,
+                Some(encoded),
+                |req| {
+                    req.headers.insert(
+                        http::header::ACCEPT,
+                        HeaderValue::from_static("application/vnd.amazon.eventstream"),
+                    );
+                    req.headers.insert(
+                        http::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    );
+                },
+            )
+            .await?;
+        Ok(spawn_converse_stream(
+            response,
+            self.session.provider().stream_idle_timeout,
+            tool_map,
+        ))
+    }
+}
+
+enum OutputBlock {
+    Text(String),
+    Tool {
+        name: String,
+        call_id: String,
+        input: String,
+    },
+    Reasoning {
+        text: String,
+        signature: String,
+        redacted: Vec<u8>,
+    },
+}
+
+/// Reassembles Bedrock content blocks while emitting Codex's incremental events.
+#[derive(Default)]
+struct ConverseStreamAssembler {
+    lifecycle: ConverseEventConverter,
+    active: Option<(u64, OutputBlock)>,
+    tools: HashMap<String, ToolIdentity>,
+}
+
+#[derive(Clone, Debug)]
+struct ToolIdentity {
+    name: String,
+    namespace: Option<String>,
+    custom: bool,
+}
+
+fn tool_wire_name(namespace: Option<&str>, name: &str) -> Result<String, String> {
+    let result = match namespace {
+        Some(namespace) => format!("{namespace}__{name}"),
+        None => name.to_string(),
+    };
+    if name.is_empty() || namespace == Some("") {
+        return Err("tool name or namespace is empty".to_string());
+    }
+    if result.len() > 64
+        || !result
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        let mut hash = Sha256::new();
+        hash.update(namespace.unwrap_or("").as_bytes());
+        hash.update([0]);
+        hash.update(name.as_bytes());
+        let digest = hash.finalize();
+        return Ok(format!("codex_{:x}", digest)[..54].to_string());
+    }
+    Ok(result)
+}
+
+fn tool_map(tools: &[Value]) -> Result<HashMap<String, ToolIdentity>, String> {
+    fn add(
+        map: &mut HashMap<String, ToolIdentity>,
+        tool: &Value,
+        namespace: Option<&str>,
+    ) -> Result<(), String> {
+        let kind = tool["type"].as_str().ok_or("tool type is missing")?;
+        if kind != "function" && kind != "custom" {
+            return Err(format!("unsupported Converse tool type: {kind}"));
+        }
+        let name = tool["name"].as_str().ok_or("tool name is missing")?;
+        let wire_name = tool_wire_name(namespace, name)?;
+        let identity = ToolIdentity {
+            name: name.to_string(),
+            namespace: namespace.map(str::to_string),
+            custom: kind == "custom",
+        };
+        if map.insert(wire_name, identity).is_some() {
+            return Err("tool names collide in Bedrock".to_string());
+        }
+        Ok(())
+    }
+    let mut map = HashMap::new();
+    for tool in tools {
+        if tool["type"] == "namespace" {
+            let namespace = tool["name"]
+                .as_str()
+                .ok_or("tool namespace name is missing")?;
+            for member in tool["tools"]
+                .as_array()
+                .ok_or("namespace tools are missing")?
+            {
+                add(&mut map, member, Some(namespace))?;
+            }
+        } else {
+            add(&mut map, tool, None)?;
+        }
+    }
+    Ok(map)
+}
+
+fn assistant_message(text: &str) -> ResponseItem {
+    ResponseItem::Message {
+        id: None,
+        encrypted_content: None,
+        status: None,
+        role: "assistant".to_string(),
+        content: vec![ContentItem::OutputText {
+            text: text.to_string(),
+            annotations: None,
+            logprobs: None,
+        }],
+        phase: None,
+        internal_chat_message_metadata_passthrough: None,
+    }
+}
+
+fn assistant_tool(name: &str, call_id: &str, arguments: &str) -> ResponseItem {
+    ResponseItem::FunctionCall {
+        id: None,
+        encrypted_content: None,
+        status: None,
+        name: name.to_string(),
+        namespace: None,
+        arguments: arguments.to_string(),
+        encrypted_function_args: None,
+        call_id: call_id.to_string(),
+        internal_chat_message_metadata_passthrough: None,
+    }
+}
+
+fn mapped_tool(
+    identity: &ToolIdentity,
+    call_id: &str,
+    arguments: &str,
+    complete: bool,
+) -> Result<ResponseItem, String> {
+    if identity.custom {
+        let input = if complete {
+            serde_json::from_str::<Value>(arguments)
+                .ok()
+                .and_then(|v| v.get("input").and_then(Value::as_str).map(str::to_string))
+                .ok_or("custom tool input must contain a string 'input'")?
+        } else {
+            String::new()
+        };
+        Ok(ResponseItem::CustomToolCall {
+            id: None,
+            encrypted_content: None,
+            status: None,
+            call_id: call_id.to_string(),
+            name: identity.name.clone(),
+            namespace: identity.namespace.clone(),
+            input,
+            internal_chat_message_metadata_passthrough: None,
+        })
+    } else {
+        let mut item = assistant_tool(&identity.name, call_id, arguments);
+        if let ResponseItem::FunctionCall { namespace, .. } = &mut item {
+            *namespace = identity.namespace.clone();
+        }
+        Ok(item)
+    }
+}
+
+impl ConverseStreamAssembler {
+    fn convert(&mut self, event_type: &str, payload: &Value) -> Result<Vec<ResponseEvent>, String> {
+        match event_type {
+            "contentBlockStart" => {
+                if !self.lifecycle.started
+                    || self.lifecycle.stop_reason.is_some()
+                    || self.active.is_some()
+                {
+                    return Err("unexpected Converse content block start".to_string());
+                }
+                let index = block_index(payload)?;
+                let tool = payload
+                    .pointer("/start/toolUse")
+                    .ok_or("unsupported Converse content block start")?;
+                let name = tool["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("tool name is missing")?;
+                let call_id = tool["toolUseId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("tool use ID is missing")?;
+                let identity = self
+                    .tools
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| ToolIdentity {
+                        name: name.to_string(),
+                        namespace: None,
+                        custom: false,
+                    });
+                let event =
+                    ResponseEvent::OutputItemAdded(mapped_tool(&identity, call_id, "", false)?);
+                self.active = Some((
+                    index,
+                    OutputBlock::Tool {
+                        name: name.to_string(),
+                        call_id: call_id.to_string(),
+                        input: String::new(),
+                    },
+                ));
+                Ok(vec![event])
+            }
+            "contentBlockDelta" => {
+                if !self.lifecycle.started || self.lifecycle.stop_reason.is_some() {
+                    return Err("Converse content delta outside an active message".to_string());
+                }
+                let index = block_index(payload)?;
+                let delta = payload
+                    .get("delta")
+                    .and_then(Value::as_object)
+                    .ok_or("Converse delta is missing")?;
+                let mut events = Vec::new();
+                if let Some(text) = delta.get("text") {
+                    let text = text.as_str().ok_or("Converse text delta is not a string")?;
+                    if self.active.is_none() {
+                        self.active = Some((index, OutputBlock::Text(String::new())));
+                        events.push(ResponseEvent::OutputItemAdded(assistant_message("")));
+                    }
+                    match &mut self.active {
+                        Some((active_index, OutputBlock::Text(content)))
+                            if *active_index == index =>
+                        {
+                            content.push_str(text)
+                        }
+                        _ => {
+                            return Err(
+                                "Converse text delta has the wrong content block".to_string()
+                            );
+                        }
+                    }
+                    events.push(ResponseEvent::OutputTextDelta(text.to_string()));
+                } else if let Some(tool) = delta.get("toolUse") {
+                    let input = tool["input"]
+                        .as_str()
+                        .ok_or("Converse tool input delta is not a string")?;
+                    match &mut self.active {
+                        Some((
+                            active_index,
+                            OutputBlock::Tool {
+                                name,
+                                call_id,
+                                input: content,
+                            },
+                        )) if *active_index == index => {
+                            content.push_str(input);
+                            if !self.tools.get(name).is_some_and(|tool| tool.custom) {
+                                events.push(ResponseEvent::ToolCallInputDelta {
+                                    item_id: call_id.clone(),
+                                    call_id: Some(call_id.clone()),
+                                    delta: input.to_string(),
+                                });
+                            }
+                        }
+                        _ => return Err("Converse tool delta has no matching start".to_string()),
+                    }
+                } else if let Some(reasoning) = delta.get("reasoningContent") {
+                    if self.active.is_none() {
+                        self.active = Some((
+                            index,
+                            OutputBlock::Reasoning {
+                                text: String::new(),
+                                signature: String::new(),
+                                redacted: Vec::new(),
+                            },
+                        ));
+                        events.push(ResponseEvent::OutputItemAdded(ResponseItem::Reasoning {
+                            id: None,
+                            summary: Vec::new(),
+                            content: None,
+                            encrypted_content: None,
+                            internal_chat_message_metadata_passthrough: None,
+                        }));
+                    }
+                    match &mut self.active {
+                        Some((
+                            active_index,
+                            OutputBlock::Reasoning {
+                                text,
+                                signature,
+                                redacted,
+                            },
+                        )) if *active_index == index => {
+                            if let Some(value) = reasoning.get("text") {
+                                let value = value.as_str().ok_or("invalid reasoning text")?;
+                                text.push_str(value);
+                                events.push(ResponseEvent::ReasoningContentDelta {
+                                    delta: value.to_string(),
+                                    content_index: 0,
+                                });
+                            } else if let Some(value) = reasoning.get("signature") {
+                                signature
+                                    .push_str(value.as_str().ok_or("invalid reasoning signature")?);
+                            } else if let Some(value) = reasoning.get("redactedContent") {
+                                let value = value.as_str().ok_or("invalid redacted reasoning")?;
+                                redacted.extend(
+                                    STANDARD
+                                        .decode(value)
+                                        .map_err(|_| "invalid redacted reasoning encoding")?,
+                                );
+                            } else {
+                                return Err("unsupported reasoning delta".to_string());
+                            }
+                        }
+                        _ => {
+                            return Err(
+                                "Converse reasoning delta has the wrong content block".to_string()
+                            );
+                        }
+                    }
+                } else {
+                    return Err("unsupported Converse content delta".to_string());
+                }
+                Ok(events)
+            }
+            "contentBlockStop" => {
+                let index = block_index(payload)?;
+                let (active_index, block) = self
+                    .active
+                    .take()
+                    .ok_or("Converse content block stopped without a start")?;
+                if active_index != index {
+                    return Err("Converse content block index mismatch".to_string());
+                }
+                let item = match block {
+                    OutputBlock::Text(text) => assistant_message(&text),
+                    OutputBlock::Tool {
+                        name,
+                        call_id,
+                        input,
+                    } => {
+                        let parsed: Value = serde_json::from_str(&input)
+                            .map_err(|_| "invalid streamed tool input")?;
+                        if !parsed.is_object() {
+                            return Err("streamed tool input must be a JSON object".to_string());
+                        }
+                        let identity = self.tools.get(&name).cloned().unwrap_or(ToolIdentity {
+                            name,
+                            namespace: None,
+                            custom: false,
+                        });
+                        mapped_tool(&identity, &call_id, &input, true)?
+                    }
+                    OutputBlock::Reasoning {
+                        text,
+                        signature,
+                        redacted,
+                    } => {
+                        if !redacted.is_empty() && (!text.is_empty() || !signature.is_empty()) {
+                            return Err(
+                                "mixed redacted and text reasoning in one block".to_string()
+                            );
+                        }
+                        let reasoning = if redacted.is_empty() {
+                            if signature.is_empty() {
+                                return Err("Converse reasoning signature is missing".to_string());
+                            }
+                            json!({"reasoningText": {"text": text, "signature": signature}})
+                        } else {
+                            json!({"redactedContent": STANDARD.encode(redacted)})
+                        };
+                        ResponseItem::Reasoning {
+                            id: None,
+                            summary: Vec::new(),
+                            content: None,
+                            encrypted_content: Some(format!(
+                                "{BEDROCK_REASONING_PREFIX}{reasoning}"
+                            )),
+                            internal_chat_message_metadata_passthrough: None,
+                        }
+                    }
+                };
+                Ok(vec![ResponseEvent::OutputItemDone(item)])
+            }
+            "messageStop" if self.active.is_some() => {
+                Err("Converse message stopped before its content block".to_string())
+            }
+            _ => Ok(self
+                .lifecycle
+                .convert(event_type, payload)?
+                .into_iter()
+                .collect()),
+        }
+    }
+}
+
+fn block_index(payload: &Value) -> Result<u64, String> {
+    payload["contentBlockIndex"]
+        .as_u64()
+        .ok_or_else(|| "Converse content block index is missing or invalid".to_string())
+}
+
+/// Decode AWS Event Stream frames and deliver translated events until completion.
+fn spawn_converse_stream(
+    mut response: StreamResponse,
+    idle_timeout: Duration,
+    tools: HashMap<String, ToolIdentity>,
+) -> ResponseStream {
+    let upstream_request_id = response
+        .headers
+        .get("x-amzn-requestid")
+        .or_else(|| response.headers.get("x-amzn-request-id"))
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let (sender, rx_event) = mpsc::channel(1600);
+    tokio::spawn(async move {
+        let mut decoder = MessageFrameDecoder::new();
+        let mut converter = ConverseStreamAssembler {
+            tools,
+            ..Default::default()
+        };
+        let mut buffer = BytesMut::new();
+        loop {
+            let next = tokio::select! {
+                _ = sender.closed() => return,
+                result = tokio::time::timeout(idle_timeout, response.bytes.next()) => result,
+            };
+            let chunk = match next {
+                Ok(Some(Ok(bytes))) => bytes,
+                Ok(Some(Err(error))) => {
+                    let _ = sender.send(Err(ApiError::Transport(error))).await;
+                    return;
+                }
+                Ok(None) => {
+                    if !buffer.is_empty()
+                        || converter.active.is_some()
+                        || converter.lifecycle.finish().is_err()
+                    {
+                        let _ = sender
+                            .send(Err(ApiError::Stream(
+                                "Converse stream ended before completion".to_string(),
+                            )))
+                            .await;
+                    }
+                    return;
+                }
+                Err(_) => {
+                    let _ = sender
+                        .send(Err(ApiError::Stream(
+                            "Converse stream timed out".to_string(),
+                        )))
+                        .await;
+                    return;
+                }
+            };
+            if buffer.len().saturating_add(chunk.len()) > 32 * 1024 * 1024 {
+                let _ = sender
+                    .send(Err(ApiError::Stream(
+                        "Converse event frame exceeds size limit".to_string(),
+                    )))
+                    .await;
+                return;
+            }
+            buffer.extend_from_slice(&chunk);
+            loop {
+                let frame = match decoder.decode_frame(&mut buffer) {
+                    Ok(DecodedFrame::Incomplete) => break,
+                    Ok(DecodedFrame::Complete(frame)) => frame,
+                    Err(error) => {
+                        let _ = sender
+                            .send(Err(ApiError::Stream(format!(
+                                "invalid Converse event frame: {error}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
+                let header = |name: &str| {
+                    frame
+                        .headers()
+                        .iter()
+                        .find(|h| h.name().as_str() == name)
+                        .and_then(|h| h.value().as_string().ok())
+                        .map(|s| s.as_str())
+                };
+                let message_type = header(":message-type");
+                if message_type != Some("event") {
+                    let kind = header(":exception-type")
+                        .or_else(|| header(":error-code"))
+                        .unwrap_or("unknown");
+                    let detail = serde_json::from_slice::<Value>(frame.payload())
+                        .ok()
+                        .and_then(|body| {
+                            body.get("message")
+                                .or_else(|| body.get("Message"))
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        });
+                    let message = match detail {
+                        Some(detail) => format!("Bedrock Converse {kind}: {detail}"),
+                        None => format!("Bedrock Converse stream error: {kind}"),
+                    };
+                    let error = match kind {
+                        "throttlingException" => ApiError::RateLimitExceeded {
+                            message,
+                            retry_after: None,
+                        },
+                        "serviceUnavailableException"
+                        | "internalServerException"
+                        | "modelStreamErrorException" => ApiError::Retryable {
+                            message,
+                            retry_after: None,
+                        },
+                        "validationException" => ApiError::InvalidRequest { message },
+                        _ => ApiError::Stream(message),
+                    };
+                    let _ = sender.send(Err(error)).await;
+                    return;
+                }
+                let Some(event_type) = header(":event-type") else {
+                    let _ = sender
+                        .send(Err(ApiError::Stream(
+                            "Converse event type is missing".to_string(),
+                        )))
+                        .await;
+                    return;
+                };
+                let payload: Value = match serde_json::from_slice(frame.payload()) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = sender
+                            .send(Err(ApiError::Stream(format!(
+                                "invalid Converse event payload: {error}"
+                            ))))
+                            .await;
+                        return;
+                    }
+                };
+                if event_type == "messageStop" {
+                    let error = match payload["stopReason"].as_str() {
+                        Some("max_tokens") => Some(ApiError::ResponseIncomplete(Box::new(
+                            codex_protocol::error::ResponseIncompleteError {
+                                partial_output: Vec::new(),
+                                reason: "max_tokens".to_string(),
+                                response_id: None,
+                                token_usage: None,
+                            },
+                        ))),
+                        Some("model_context_window_exceeded") => {
+                            Some(ApiError::ContextWindowExceeded)
+                        }
+                        Some("content_filtered") | Some("guardrail_intervened") => {
+                            Some(ApiError::ContentFilter)
+                        }
+                        _ => None,
+                    };
+                    if let Some(error) = error {
+                        let _ = sender.send(Err(error)).await;
+                        return;
+                    }
+                }
+                let events = match converter.convert(event_type, &payload) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        let _ = sender.send(Err(ApiError::Stream(error))).await;
+                        return;
+                    }
+                };
+                for event in events {
+                    let done = matches!(event, ResponseEvent::Completed { .. });
+                    if sender.send(Ok(event)).await.is_err() || done {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    ResponseStream {
+        routing_affinity: None,
+        rx_event,
+        upstream_request_id,
+        interrupt: None,
+    }
+}
 
 /// Convert a plain-text conversation message to Bedrock's format.
+#[cfg(test)]
 pub(crate) fn text_message(role: &str, text: &str) -> Result<Value, String> {
     match role {
         "user" | "assistant" => Ok(json!({
@@ -55,7 +801,10 @@ pub(crate) fn convert_message(item: &ResponseItem) -> Result<Value, String> {
             Ok(json!({ "role": role, "content": blocks }))
         }
 
-        _ => Err("unsupported Codex conversation item".to_string()),
+        _ => Err(format!(
+            "unsupported Codex conversation item: {}",
+            item.item_type()
+        )),
     }
 }
 
@@ -79,11 +828,168 @@ fn image_block(image: &ImageReference) -> Result<Value, String> {
     Ok(json!({"image": {"format": format, "source": {"bytes": data}}}))
 }
 
+fn convert_text_delta(payload: &Value) -> Result<ResponseEvent, String> {
+    let delta = &payload["delta"];
+    if delta.is_null() {
+        return Err("Bedrock Response event: 'delta' is missing".to_string());
+    }
+
+    let text = delta["text"]
+        .as_str()
+        .ok_or_else(|| "Bedrock Response event: 'text' is missing or not a string".to_string())?;
+
+    Ok(ResponseEvent::OutputTextDelta(text.to_string()))
+}
+
+/// Convert a decoded Converse event into the corresponding Codex event.
+fn convert_event(event_type: &str, payload: &Value) -> Result<ResponseEvent, String> {
+    match event_type {
+        "messageStart" => Ok(ResponseEvent::Created { response_id: None }),
+        "contentBlockDelta" => convert_text_delta(payload),
+        _ => Err(format!("unsupported Converse event type: {event_type}")),
+    }
+}
+
+/// Tracks the stop reason until Bedrock sends the subsequent usage metadata.
+#[derive(Default)]
+struct ConverseEventConverter {
+    started: bool,
+    stop_reason: Option<ConverseStopReason>,
+    completed: bool,
+}
+
+#[derive(Clone, Copy)]
+enum ConverseStopReason {
+    EndTurn,
+    ToolUse,
+    StopSequence,
+}
+
+impl ConverseEventConverter {
+    /// A stop event is buffered; completion is emitted only after usage arrives.
+    fn convert(
+        &mut self,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<Option<ResponseEvent>, String> {
+        if self.completed {
+            return Err("Converse event received after completion".to_string());
+        }
+
+        match event_type {
+            "messageStart" => {
+                if self.started {
+                    return Err("duplicate Converse messageStart".to_string());
+                }
+                self.started = true;
+                convert_event(event_type, payload).map(Some)
+            }
+            "contentBlockDelta" => {
+                if !self.started || self.stop_reason.is_some() {
+                    return Err("Converse content delta outside an active message".to_string());
+                }
+                convert_event(event_type, payload).map(Some)
+            }
+            "messageStop" => {
+                if !self.started || self.stop_reason.is_some() {
+                    return Err("unexpected Converse messageStop".to_string());
+                }
+                let reason = payload["stopReason"]
+                    .as_str()
+                    .ok_or("Converse messageStop is missing a stop reason")?;
+                self.stop_reason = Some(match reason {
+                    "end_turn" => ConverseStopReason::EndTurn,
+                    "tool_use" => ConverseStopReason::ToolUse,
+                    "stop_sequence" => ConverseStopReason::StopSequence,
+                    _ => return Err(format!("unsupported Converse stop reason: {reason}")),
+                });
+                Ok(None)
+            }
+            "metadata" => {
+                let reason = self
+                    .stop_reason
+                    .ok_or("Converse metadata arrived before messageStop")?;
+                let usage = parse_converse_usage(payload)?;
+                self.completed = true;
+                Ok(Some(ResponseEvent::Completed {
+                    // Converse doesn't return a Responses API response ID. An empty
+                    // ID prevents reuse as a previous_response_id in Codex.
+                    response_id: String::new(),
+                    token_usage: Some(usage),
+                    usage_metadata: None,
+                    reasoning_removals: None,
+                    end_turn: match reason {
+                        ConverseStopReason::EndTurn => Some(true),
+                        ConverseStopReason::ToolUse => Some(false),
+                        ConverseStopReason::StopSequence => None,
+                    },
+                }))
+            }
+            _ => Err(format!("unsupported Converse event type: {event_type}")),
+        }
+    }
+
+    /// EOF is only successful once the stop and metadata have both arrived.
+    fn finish(&self) -> Result<(), String> {
+        if self.completed {
+            Ok(())
+        } else {
+            Err("Converse stream ended before completion metadata".to_string())
+        }
+    }
+}
+
+fn parse_converse_usage(payload: &Value) -> Result<TokenUsage, String> {
+    let usage = payload
+        .get("usage")
+        .and_then(Value::as_object)
+        .ok_or("Converse metadata is missing usage")?;
+    let required = |field: &str| -> Result<i64, String> {
+        usage
+            .get(field)
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 0)
+            .ok_or_else(|| format!("Converse usage '{field}' is missing or invalid"))
+    };
+    let optional = |field: &str| -> Result<i64, String> {
+        match usage.get(field) {
+            None => Ok(0),
+            Some(value) => value
+                .as_i64()
+                .filter(|value| *value >= 0)
+                .ok_or_else(|| format!("Converse usage '{field}' is invalid")),
+        }
+    };
+    Ok(TokenUsage {
+        input_tokens: required("inputTokens")?,
+        output_tokens: required("outputTokens")?,
+        total_tokens: required("totalTokens")?,
+        cached_input_tokens: optional("cacheReadInputTokens")?,
+        cache_write_input_tokens: optional("cacheWriteInputTokens")?,
+        reasoning_output_tokens: 0,
+        codex_rollout_budget_units: None,
+    })
+}
+
 pub(crate) fn convert_messages(items: &[ResponseItem]) -> Result<Vec<Value>, String> {
     let mut response_item_list: Vec<Value> = Vec::new();
 
     for item in items {
         let val = match item {
+            ResponseItem::Reasoning {
+                encrypted_content: Some(encoded),
+                ..
+            } => {
+                let encoded = encoded
+                    .strip_prefix(BEDROCK_REASONING_PREFIX)
+                    .ok_or("reasoning was not generated by Bedrock Converse")?;
+                let reasoning: Value = serde_json::from_str(encoded)
+                    .map_err(|_| "invalid stored Converse reasoning")?;
+                if !reasoning.is_object() {
+                    return Err("invalid stored Converse reasoning".to_string());
+                }
+                json!({"role": "assistant", "content": [{"reasoningContent": reasoning}]})
+            }
             ResponseItem::FunctionCall {
                 name,
                 namespace,
@@ -93,10 +999,7 @@ pub(crate) fn convert_messages(items: &[ResponseItem]) -> Result<Vec<Value>, Str
                 encrypted_function_args,
                 ..
             } => {
-                if namespace.is_some()
-                    || encrypted_content.is_some()
-                    || encrypted_function_args.is_some()
-                {
+                if encrypted_content.is_some() || encrypted_function_args.is_some() {
                     return Err(
                         "namespaced or encrypted function calls are not supported by Converse"
                             .to_string(),
@@ -108,23 +1011,32 @@ pub(crate) fn convert_messages(items: &[ResponseItem]) -> Result<Vec<Value>, Str
                     return Err("function call arguments must be a JSON object".to_string());
                 }
                 json!({"role": "assistant", "content": [{"toolUse": {
-                    "toolUseId": call_id, "name": name, "input": input
+                    "toolUseId": call_id, "name": tool_wire_name(namespace.as_deref(), name)?, "input": input
                 }}]})
             }
-            ResponseItem::FunctionCallOutput {
-                call_id,
-                output,
+            ResponseItem::CustomToolCall {
+                name,
                 namespace,
+                call_id,
+                input,
+                encrypted_content,
                 ..
             } => {
-                if namespace.is_some() {
+                if encrypted_content.is_some() {
                     return Err(
-                        "namespaced function outputs are not supported by Converse".to_string()
+                        "encrypted custom tool calls are not supported by Converse".to_string()
                     );
                 }
-                let call_id = call_id
-                    .as_ref()
-                    .ok_or("tool output is missing its call ID")?;
+                json!({"role": "assistant", "content": [{"toolUse": {"toolUseId": call_id, "name": tool_wire_name(namespace.as_deref(), name)?, "input": {"input": input}}}]})
+            }
+            ResponseItem::FunctionCallOutput {
+                call_id: Some(call_id),
+                output,
+                ..
+            }
+            | ResponseItem::CustomToolCallOutput {
+                call_id, output, ..
+            } => {
                 let content = match &output.body {
                     FunctionCallOutputBody::Text(text) => vec![json!({"text": text})],
                     FunctionCallOutputBody::ContentItems(items) => items
@@ -224,28 +1136,44 @@ pub(crate) fn build_request<'a>(
 
 /// Translate Responses-style function definitions into Converse tool specs.
 fn convert_tools(tools: &[Value]) -> Result<Vec<Value>, String> {
-    tools
-        .iter()
-        .map(|tool| {
-            if tool.get("type").and_then(Value::as_str) != Some("function") {
-                return Err("only function tools are supported by Converse".to_string());
-            }
-            let name = tool
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or("function tool is missing its name")?;
-            let schema = tool
+    fn one(tool: &Value, namespace: Option<&str>) -> Result<Value, String> {
+        let name = tool["name"].as_str().ok_or("tool name is missing")?;
+        let wire_name = tool_wire_name(namespace, name)?;
+        let schema = match tool["type"].as_str() {
+            Some("function") => tool
                 .get("parameters")
-                .filter(|s| s.is_object())
-                .ok_or("function tool is missing its JSON input schema")?;
-            let mut spec = json!({"name": name, "inputSchema": {"json": schema}});
-            if let Some(description) = tool.get("description").and_then(Value::as_str) {
-                spec["description"] = json!(description);
+                .filter(|schema| schema.is_object())
+                .cloned()
+                .ok_or("function tool is missing its JSON input schema")?,
+            Some("custom") => {
+                json!({"type": "object", "properties": {"input": {"type": "string", "description": "The complete input for this tool."}}, "required": ["input"], "additionalProperties": false})
             }
-            Ok(json!({"toolSpec": spec}))
-        })
-        .collect()
+            _ => return Err("unsupported Converse tool type".to_string()),
+        };
+        let mut spec = json!({"name": wire_name, "inputSchema": {"json": schema}});
+        if let Some(description) = tool.get("description").and_then(Value::as_str) {
+            spec["description"] = json!(description);
+        }
+        Ok(json!({"toolSpec": spec}))
+    }
+    tool_map(tools)?;
+    let mut result = Vec::new();
+    for tool in tools {
+        if tool["type"] == "namespace" {
+            let namespace = tool["name"]
+                .as_str()
+                .ok_or("tool namespace name is missing")?;
+            for member in tool["tools"]
+                .as_array()
+                .ok_or("namespace tools are missing")?
+            {
+                result.push(one(member, Some(namespace))?);
+            }
+        } else {
+            result.push(one(tool, None)?);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -363,7 +1291,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_tool_definitions() {
-        assert!(convert_tools(&[json!({"type": "custom", "name": "patch"})]).is_err());
+        assert!(convert_tools(&[json!({"type": "web_search"})]).is_err());
     }
 
     #[test]
@@ -382,5 +1310,376 @@ mod tests {
             body["messages"],
             json!([{"role": "user", "content": [{"text": "Hello"}]}])
         );
+    }
+
+    #[test]
+    fn convert_text_delta_is_missing() {
+        let payload = json!({});
+        let err = convert_text_delta(&payload).unwrap_err();
+        assert_eq!(err, "Bedrock Response event: 'delta' is missing");
+        let payload = json!({"delta": {}});
+        let err = convert_text_delta(&payload).unwrap_err();
+        assert_eq!(
+            err,
+            "Bedrock Response event: 'text' is missing or not a string"
+        );
+    }
+
+    #[test]
+    fn convert_text_delta_preserves_text() {
+        let payload = json!({ "delta": { "text": "Hello" } });
+        let event = convert_text_delta(&payload).unwrap();
+
+        match event {
+            ResponseEvent::OutputTextDelta(text) => assert_eq!(text, "Hello"),
+            _ => panic!("expected a text delta"),
+        }
+    }
+
+    #[test]
+    fn convert_text_delta_rejects_non_string() {
+        let payload = json!({ "delta": { "text": 42 } });
+        let err = convert_text_delta(&payload).unwrap_err();
+
+        assert_eq!(
+            err,
+            "Bedrock Response event: 'text' is missing or not a string"
+        );
+    }
+
+    #[test]
+    fn convert_event_handles_message_start() {
+        let event = convert_event("messageStart", &json!({ "role": "assistant" })).unwrap();
+        assert!(matches!(
+            event,
+            ResponseEvent::Created { response_id: None }
+        ));
+    }
+
+    #[test]
+    fn convert_event_handles_text_delta() {
+        let payload = json!({ "contentBlockIndex": 0, "delta": { "text": "Hello" } });
+        let event = convert_event("contentBlockDelta", &payload).unwrap();
+        match event {
+            ResponseEvent::OutputTextDelta(text) => assert_eq!(text, "Hello"),
+            _ => panic!("expected a text delta"),
+        }
+    }
+
+    #[test]
+    fn convert_event_rejects_unsupported_type() {
+        let err = convert_event("unknownEvent", &json!({})).unwrap_err();
+        assert_eq!(err, "unsupported Converse event type: unknownEvent");
+    }
+
+    #[test]
+    fn completion_waits_for_metadata_and_preserves_usage() {
+        let mut converter = ConverseEventConverter::default();
+        assert!(matches!(
+            converter
+                .convert("messageStart", &json!({"role": "assistant"}))
+                .unwrap(),
+            Some(ResponseEvent::Created { response_id: None })
+        ));
+        assert!(
+            converter
+                .convert("messageStop", &json!({"stopReason": "end_turn"}))
+                .unwrap()
+                .is_none()
+        );
+        assert!(converter.finish().is_err());
+
+        let event = converter
+            .convert(
+                "metadata",
+                &json!({"usage": {
+                    "inputTokens": 47, "outputTokens": 20, "totalTokens": 67,
+                    "cacheReadInputTokens": 10, "cacheWriteInputTokens": 4
+                }}),
+            )
+            .unwrap();
+        match event {
+            Some(ResponseEvent::Completed {
+                response_id,
+                token_usage: Some(usage),
+                end_turn,
+                ..
+            }) => {
+                assert!(response_id.is_empty());
+                assert_eq!(end_turn, Some(true));
+                assert_eq!(usage.input_tokens, 47);
+                assert_eq!(usage.output_tokens, 20);
+                assert_eq!(usage.total_tokens, 67);
+                assert_eq!(usage.cached_input_tokens, 10);
+                assert_eq!(usage.cache_write_input_tokens, 4);
+            }
+            _ => panic!("expected a completed response with usage"),
+        }
+        assert!(converter.finish().is_ok());
+        assert!(converter.convert("metadata", &json!({})).is_err());
+    }
+
+    #[test]
+    fn tool_stop_does_not_end_the_agent_turn() {
+        let mut converter = ConverseEventConverter::default();
+        converter.convert("messageStart", &json!({})).unwrap();
+        converter
+            .convert("messageStop", &json!({"stopReason": "tool_use"}))
+            .unwrap();
+        let event = converter
+            .convert(
+                "metadata",
+                &json!({"usage": {
+                    "inputTokens": 1, "outputTokens": 2, "totalTokens": 3
+                }}),
+            )
+            .unwrap();
+        assert!(matches!(
+            event,
+            Some(ResponseEvent::Completed {
+                end_turn: Some(false),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_incomplete_out_of_order_and_invalid_completion() {
+        let mut converter = ConverseEventConverter::default();
+        assert!(converter.convert("metadata", &json!({})).is_err());
+        converter.convert("messageStart", &json!({})).unwrap();
+        assert!(converter.convert("messageStart", &json!({})).is_err());
+        assert!(
+            converter
+                .convert("messageStop", &json!({"stopReason": "max_tokens"}))
+                .is_err()
+        );
+        converter
+            .convert("messageStop", &json!({"stopReason": "end_turn"}))
+            .unwrap();
+        assert!(
+            converter
+                .convert(
+                    "metadata",
+                    &json!({"usage": {
+                        "inputTokens": -1, "outputTokens": 2, "totalTokens": 3
+                    }})
+                )
+                .is_err()
+        );
+        assert!(converter.finish().is_err());
+    }
+
+    #[test]
+    fn assembles_streamed_text_and_tool_call() {
+        let mut converter = ConverseStreamAssembler::default();
+        converter
+            .convert("messageStart", &json!({"role": "assistant"}))
+            .unwrap();
+        let events = converter
+            .convert(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 0, "delta": {"text": "Hello"}}),
+            )
+            .unwrap();
+        assert!(
+            matches!(&events[..], [ResponseEvent::OutputItemAdded(ResponseItem::Message { .. }), ResponseEvent::OutputTextDelta(text)] if text == "Hello")
+        );
+        let events = converter
+            .convert("contentBlockStop", &json!({"contentBlockIndex": 0}))
+            .unwrap();
+        assert!(
+            matches!(&events[..], [ResponseEvent::OutputItemDone(ResponseItem::Message { content, .. })] if matches!(&content[..], [ContentItem::OutputText { text, .. }] if text == "Hello"))
+        );
+        converter.convert("contentBlockStart", &json!({"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tool-1", "name": "read_file"}}})).unwrap();
+        converter
+            .convert(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 1, "delta": {"toolUse": {"input": "{\"path\":"}}}),
+            )
+            .unwrap();
+        converter
+            .convert(
+                "contentBlockDelta",
+                &json!({"contentBlockIndex": 1, "delta": {"toolUse": {"input": "\"x\"}"}}}),
+            )
+            .unwrap();
+        let events = converter
+            .convert("contentBlockStop", &json!({"contentBlockIndex": 1}))
+            .unwrap();
+        assert!(
+            matches!(&events[..], [ResponseEvent::OutputItemDone(ResponseItem::FunctionCall { name, call_id, arguments, .. })] if name == "read_file" && call_id == "tool-1" && arguments == "{\"path\":\"x\"}")
+        );
+    }
+
+    #[test]
+    fn replays_signed_reasoning_without_modification() {
+        let mut converter = ConverseStreamAssembler::default();
+        converter.convert("messageStart", &json!({})).unwrap();
+        converter.convert("contentBlockDelta", &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "thinking"}}})).unwrap();
+        converter.convert("contentBlockDelta", &json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "signed"}}})).unwrap();
+        let mut events = converter
+            .convert("contentBlockStop", &json!({"contentBlockIndex": 0}))
+            .unwrap();
+        let Some(ResponseEvent::OutputItemDone(item)) = events.pop() else {
+            panic!("missing reasoning item")
+        };
+        assert_eq!(
+            convert_messages(&[item]).unwrap(),
+            vec![
+                json!({"role": "assistant", "content": [{"reasoningContent": {"reasoningText": {"text": "thinking", "signature": "signed"}}}]})
+            ]
+        );
+    }
+    fn frame(kind: &str, payload: Value) -> bytes::Bytes {
+        use aws_smithy_eventstream::frame::write_message_to;
+        use aws_smithy_types::event_stream::{Header, HeaderValue, Message};
+        let message = Message::new(payload.to_string())
+            .add_header(Header::new(
+                ":message-type",
+                HeaderValue::String("event".into()),
+            ))
+            .add_header(Header::new(
+                ":event-type",
+                HeaderValue::String(kind.to_owned().into()),
+            ));
+        let mut encoded = BytesMut::new();
+        write_message_to(&message, &mut encoded).unwrap();
+        encoded.freeze()
+    }
+
+    #[tokio::test]
+    async fn decodes_fragmented_binary_stream_and_rejects_truncation() {
+        use futures::stream;
+        let mut all = Vec::new();
+        for (kind, value) in [
+            ("messageStart", json!({"role":"assistant"})),
+            (
+                "contentBlockDelta",
+                json!({"contentBlockIndex":0,"delta":{"text":"Hello"}}),
+            ),
+            ("contentBlockStop", json!({"contentBlockIndex":0})),
+            ("messageStop", json!({"stopReason":"end_turn"})),
+            (
+                "metadata",
+                json!({"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}),
+            ),
+        ] {
+            all.extend_from_slice(&frame(kind, value));
+        }
+        let chunks: Vec<_> = all
+            .chunks(7)
+            .map(|chunk| Ok(bytes::Bytes::copy_from_slice(chunk)))
+            .collect();
+        let response = StreamResponse {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            bytes: Box::pin(stream::iter(chunks)),
+        };
+        let events: Vec<_> =
+            spawn_converse_stream(response, Duration::from_secs(1), HashMap::new())
+                .collect()
+                .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Ok(ResponseEvent::OutputTextDelta(text)) if text == "Hello"))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Ok(ResponseEvent::Completed { .. }))
+        ));
+        let response = StreamResponse {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            bytes: Box::pin(stream::iter(vec![Ok(bytes::Bytes::copy_from_slice(
+                &all[..all.len() - 3],
+            ))])),
+        };
+        let events: Vec<_> =
+            spawn_converse_stream(response, Duration::from_secs(1), HashMap::new())
+                .collect()
+                .await;
+        assert!(matches!(events.last(), Some(Err(ApiError::Stream(_)))));
+    }
+
+    #[test]
+    fn translates_namespaced_custom_tools_and_their_calls() {
+        let tools = vec![
+            json!({"type":"namespace", "name":"editor", "tools":[{"type":"custom", "name":"patch", "description":"Apply patch"}]}),
+        ];
+        assert_eq!(
+            convert_tools(&tools).unwrap()[0]["toolSpec"]["name"],
+            "editor__patch"
+        );
+        let mut converter = ConverseStreamAssembler {
+            tools: tool_map(&tools).unwrap(),
+            ..Default::default()
+        };
+        converter.convert("messageStart", &json!({})).unwrap();
+        converter.convert("contentBlockStart", &json!({"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"1","name":"editor__patch"}}})).unwrap();
+        converter.convert("contentBlockDelta", &json!({"contentBlockIndex":0,"delta":{"toolUse":{"input":"{\"input\":\"patch text\"}"}}})).unwrap();
+        let mut result = converter
+            .convert("contentBlockStop", &json!({"contentBlockIndex":0}))
+            .unwrap();
+        let Some(ResponseEvent::OutputItemDone(call)) = result.pop() else {
+            panic!("missing tool call")
+        };
+        assert!(
+            matches!(&call, ResponseItem::CustomToolCall { name, namespace: Some(namespace), input, .. } if name == "patch" && namespace == "editor" && input == "patch text")
+        );
+        assert_eq!(
+            convert_messages(&[call]).unwrap()[0]["content"][0]["toolUse"]["name"],
+            "editor__patch"
+        );
+    }
+
+    #[test]
+    fn long_tool_names_are_stable_and_collisions_are_rejected() {
+        let long_name = "example".repeat(20);
+        let wire = tool_wire_name(Some("namespace"), &long_name).unwrap();
+        assert!(wire.len() <= 64);
+        assert_eq!(wire, tool_wire_name(Some("namespace"), &long_name).unwrap());
+        assert_ne!(wire, tool_wire_name(Some("other"), &long_name).unwrap());
+        let tools = vec![
+            json!({"type": "function", "name": "a__b", "parameters": {"type":"object"}}),
+            json!({"type":"namespace", "name":"a", "tools":[{"type":"function", "name":"b", "parameters":{"type":"object"}}]}),
+        ];
+        assert!(tool_map(&tools).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_corrupt_frames_and_reports_token_limit() {
+        use futures::stream;
+        let mut corrupt = frame("messageStart", json!({"role":"assistant"})).to_vec();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 1;
+        let response = StreamResponse {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            bytes: Box::pin(stream::iter(vec![Ok(bytes::Bytes::from(corrupt))])),
+        };
+        let events: Vec<_> =
+            spawn_converse_stream(response, Duration::from_secs(1), HashMap::new())
+                .collect()
+                .await;
+        assert!(matches!(events.as_slice(), [Err(ApiError::Stream(_))]));
+        let frames = vec![
+            Ok(frame("messageStart", json!({"role":"assistant"}))),
+            Ok(frame("messageStop", json!({"stopReason":"max_tokens"}))),
+        ];
+        let response = StreamResponse {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            bytes: Box::pin(stream::iter(frames)),
+        };
+        let events: Vec<_> =
+            spawn_converse_stream(response, Duration::from_secs(1), HashMap::new())
+                .collect()
+                .await;
+        assert!(matches!(
+            events.last(),
+            Some(Err(ApiError::ResponseIncomplete(_)))
+        ));
     }
 }

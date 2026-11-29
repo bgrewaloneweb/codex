@@ -12,6 +12,7 @@ path = "src/lib.rs"
 workspace = true
 
 [dependencies]
+bytes = { workspace = true }
 codex-thread-context-ids = { workspace = true }
 codex-utils-process = { workspace = true }
 anyhow = { workspace = true }

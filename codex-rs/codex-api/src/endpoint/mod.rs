@@ -10,6 +10,9 @@ mod responses_websocket_probe;
 pub(crate) mod search;
 mod session;
 
+pub use converse::ConverseClient;
+pub use converse::converse_provider;
+pub use converse::converse_request_path;
 pub use images::ImageRequestError;
 pub use images::ImagesClient;
 pub use memories::MemoriesClient;

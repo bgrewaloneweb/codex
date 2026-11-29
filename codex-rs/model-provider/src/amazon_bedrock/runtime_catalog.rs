@@ -68,6 +68,14 @@ pub(super) fn static_runtime_model_catalog() -> ModelsResponse {
     claude_sonnet.priority = models.len() as i32;
     models.push(claude_sonnet);
 
+    let mut claude_opus = bundled_model("claude-opus-5.5");
+    claude_opus.slug = "eu.anthropic.claude-opus-5-5".to_string();
+    claude_opus.display_name = "Claude Opus 5.5 (EU)".to_string();
+    claude_opus.visibility = ModelVisibility::List;
+    claude_opus.wire_api = Some(WireApi::Converse);
+    claude_opus.priority = models.len() as i32;
+    models.push(claude_opus);
+
     normalize_bundled_bedrock_catalog(ModelsResponse { models }, BedrockEndpoint::Runtime)
 }
 

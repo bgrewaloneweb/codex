@@ -47,6 +47,7 @@ use codex_api::AgentIdentityTelemetry;
 use codex_api::ApiError;
 use codex_api::AuthProvider;
 use codex_api::Compression;
+use codex_api::ConverseClient as ApiConverseClient;
 use codex_api::MemoriesClient as ApiMemoriesClient;
 use codex_api::MemorySummarizeInput as ApiMemorySummarizeInput;
 use codex_api::MemorySummarizeOutput as ApiMemorySummarizeOutput;
@@ -2110,10 +2111,33 @@ impl ResponsesHttpExecutor<'_> {
         let mut provider_auth_recovery_attempted = false;
         let mut pending_retry = PendingUnauthorizedRetry::default();
         loop {
-            let client_setup = self
+            let mut client_setup = self
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
+            let converse = model_info
+                .wire_api
+                .unwrap_or(self.client.state.provider.info().wire_api)
+                == WireApi::Converse;
+            let endpoint = if converse {
+                if !self
+                    .client
+                    .state
+                    .provider
+                    .info()
+                    .is_amazon_bedrock_runtime()
+                {
+                    return Err(CodexErr::UnsupportedOperation(
+                        "Converse requires the Amazon Bedrock Runtime provider".to_string(),
+                    ));
+                }
+                client_setup.api_provider = codex_api::converse_provider(client_setup.api_provider)
+                    .map_err(|error| self.client.state.provider.map_api_error(error))?;
+                codex_api::converse_request_path(&model_info.slug)
+                    .map_err(|error| self.client.state.provider.map_api_error(error))?
+            } else {
+                "/responses".to_string()
+            };
             if expected_auth_owner.as_ref().is_some_and(|owner| {
                 Some(owner) != client_setup.auth_owner.as_ref() || !owner.is_current()
             }) {
@@ -2132,8 +2156,8 @@ impl ResponsesHttpExecutor<'_> {
                 include_internal && self.client.captures_result_bodies(),
                 &responses_headers,
             );
-            tracing::Span::current().record("api.path", "/responses");
-            let transport = client_setup.http_transport("/responses")?;
+            tracing::Span::current().record("api.path", endpoint.as_str());
+            let transport = client_setup.http_transport(&endpoint)?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -2144,7 +2168,11 @@ impl ResponsesHttpExecutor<'_> {
             let (request_telemetry, sse_telemetry) = ModelClientSession::build_streaming_telemetry(
                 session_telemetry,
                 request_auth_context,
-                RequestRouteTelemetry::for_endpoint("/responses"),
+                RequestRouteTelemetry::for_endpoint(if converse {
+                    "/model/{model}/converse-stream"
+                } else {
+                    "/responses"
+                }),
                 self.client.state.auth_env_telemetry.clone(),
             );
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
@@ -2232,28 +2260,31 @@ impl ResponsesHttpExecutor<'_> {
                 }
                 request.input = input;
             }
-            let client = ApiResponsesClient::new(
-                transport,
-                client_setup.api_provider,
-                client_setup.api_auth,
-            )
-            .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
             options.tool_results = self.client.sampling_result_bodies(
                 responses_metadata,
                 result_body_destination.as_ref(),
                 &request.input,
             );
-            let stream_result = client
-                .stream_request_with_observer(request, options, |wire| {
-                    inference_trace_attempt.record_started(
-                        wire.clone(),
-                        self.client
-                            .prepared_prompt_for_trace(&inference_trace_attempt, prompt),
-                        history_ids,
-                        || Ok(None),
-                    );
-                })
-                .await;
+            let observe_wire = |wire: &bytes::Bytes| {
+                inference_trace_attempt.record_started(
+                    wire.clone(),
+                    self.client
+                        .prepared_prompt_for_trace(&inference_trace_attempt, prompt),
+                    history_ids,
+                    || Ok(None),
+                );
+            };
+            let stream_result = if converse {
+                ApiConverseClient::new(transport, client_setup.api_provider, client_setup.api_auth)
+                    .with_telemetry(Some(request_telemetry))
+                    .stream_request_with_observer(request, options, observe_wire)
+                    .await
+            } else {
+                ApiResponsesClient::new(transport, client_setup.api_provider, client_setup.api_auth)
+                    .with_telemetry(Some(request_telemetry), Some(sse_telemetry))
+                    .stream_request_with_observer(request, options, observe_wire)
+                    .await
+            };
 
             match stream_result {
                 Ok(stream) => {
@@ -2760,6 +2791,13 @@ impl ModelClientSession {
         responses_metadata: &CodexResponsesMetadata,
         reuse_response: bool,
     ) -> Result<()> {
+        if model_info
+            .wire_api
+            .unwrap_or(self.client.state.provider.info().wire_api)
+            != WireApi::Responses
+        {
+            return Ok(());
+        }
         if !self.client.responses_websocket_enabled() {
             return Ok(());
         }
@@ -2865,11 +2903,8 @@ impl ModelClientSession {
             .wire_api
             .unwrap_or(self.client.state.provider.info().wire_api);
         match wire_api {
-            WireApi::Converse => Err(CodexErr::UnsupportedOperation(
-                "Bedrock Converse is not implemented yet".to_string(),
-            )),
-            WireApi::Responses => {
-                if self.client.responses_websocket_enabled() {
+            WireApi::Converse | WireApi::Responses => {
+                if wire_api == WireApi::Responses && self.client.responses_websocket_enabled() {
                     let request_trace = current_span_w3c_trace_context();
                     match self
                         .stream_responses_websocket(
