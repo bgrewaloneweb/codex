@@ -144,6 +144,8 @@ openssl-sys = { workspace = true, features = ["vendored"] }
 openssl-sys = { workspace = true, features = ["vendored"] }
 
 [dev-dependencies]
+aws-smithy-eventstream = { workspace = true }
+aws-smithy-types = { workspace = true }
 codex-thread-context-ids-test-support = { workspace = true }
 codex-backend-client = { workspace = true }
 codex-message-board = { workspace = true }

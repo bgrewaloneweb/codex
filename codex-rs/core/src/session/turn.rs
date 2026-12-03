@@ -1806,9 +1806,18 @@ async fn maybe_run_previous_model_inline_compact(
         turn_context.model_info().comp_hash.as_deref(),
     );
     let previous_model = previous_turn_settings.model;
-    if !should_compact_for_comp_hash_change && previous_model == turn_context.model_info().slug {
+    let model_changed = previous_model != turn_context.model_info().slug;
+    if !should_compact_for_comp_hash_change && !model_changed {
         return Ok(());
     }
+    let needs_portable_summary = model_changed
+        && turn_context.provider.info().is_amazon_bedrock_runtime()
+        && sess.clone_history().await.raw_items().any(|item| {
+            matches!(
+                item,
+                ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
+            )
+        });
     let mut previous_model_turn_context = turn_context
         .with_model(previous_model.clone(), &sess.services.models_manager)
         .await;
@@ -1822,7 +1831,11 @@ async fn maybe_run_previous_model_inline_compact(
     );
     let previous_model_turn_context = Arc::new(previous_model_turn_context);
 
-    let reason = if should_compact_for_comp_hash_change {
+    let reason = if needs_portable_summary {
+        // Older Runtime sessions may still have a Responses checkpoint. The
+        // previous model can read it and produce a summary the next model can use.
+        CompactionReason::ModelSwitch
+    } else if should_compact_for_comp_hash_change {
         CompactionReason::CompHashChanged
     } else {
         let Some(old_context_window) = previous_model_turn_context.model_context_window() else {

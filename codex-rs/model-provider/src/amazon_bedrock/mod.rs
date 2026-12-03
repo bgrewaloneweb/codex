@@ -308,7 +308,12 @@ impl ModelProvider for AmazonBedrockModelProvider {
             image_generation: false,
             web_search: self.endpoint == BedrockEndpoint::Mantle,
             external_web_access: false,
-            remote_compaction: RemoteCompactionSupport::V2,
+            // Runtime threads can switch between Responses and Converse. Keep
+            // compacted history readable by both protocols.
+            remote_compaction: match self.endpoint {
+                BedrockEndpoint::Mantle => RemoteCompactionSupport::V2,
+                BedrockEndpoint::Runtime => RemoteCompactionSupport::Unsupported,
+            },
         }
     }
 
@@ -734,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn runtime_capabilities_disable_web_search_and_support_v2_remote_compaction() {
+    fn runtime_capabilities_use_portable_compaction() {
         let provider = AmazonBedrockModelProvider::new(
             ModelProviderInfo::create_amazon_bedrock_runtime_provider(/*aws*/ None),
             /*auth_manager*/ None,
@@ -747,7 +752,7 @@ mod tests {
                 image_generation: false,
                 web_search: false,
                 external_web_access: false,
-                remote_compaction: RemoteCompactionSupport::V2,
+                remote_compaction: RemoteCompactionSupport::Unsupported,
             }
         );
     }

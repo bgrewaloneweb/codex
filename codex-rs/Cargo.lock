@@ -3065,6 +3065,8 @@ dependencies = [
  "assert_cmd",
  "assert_matches",
  "async-channel",
+ "aws-smithy-eventstream",
+ "aws-smithy-types",
  "base64 0.22.1",
  "bm25",
  "bytes",

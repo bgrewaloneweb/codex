@@ -463,6 +463,7 @@ pub enum CompactionReason {
     UserRequested,
     ContextLimit,
     ModelDownshift,
+    ModelSwitch,
     CompHashChanged,
 }
 

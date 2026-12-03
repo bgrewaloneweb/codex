@@ -46,6 +46,7 @@ pub(crate) fn record_model_fallback(
         CompactionReason::UserRequested => "user_requested",
         CompactionReason::ContextLimit => "context_limit",
         CompactionReason::ModelDownshift => "model_downshift",
+        CompactionReason::ModelSwitch => "model_switch",
         CompactionReason::CompHashChanged => "comp_hash_changed",
     };
     let implementation_tag = match implementation {

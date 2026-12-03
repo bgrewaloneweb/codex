@@ -24,6 +24,7 @@ use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::models::plaintext_agent_message_content;
 use codex_protocol::protocol::TokenUsage;
 
 use crate::Provider;
@@ -138,17 +139,42 @@ impl<T: HttpTransport> ConverseClient<T> {
             .and_then(|reasoning| reasoning.effort.as_ref())
         {
             match effort.as_str() {
-                "none" => return Err(ApiError::InvalidRequest { message: "Claude 5.5 uses adaptive reasoning and does not support reasoning effort 'none'".to_string() }),
+                // Claude always supports adaptive thinking. A setting carried over
+                // from another model can use Claude's default effort.
+                "none" => {}
                 "low" | "medium" | "high" | "xhigh" | "max" => {
-                    body["additionalModelRequestFields"] = json!({"output_config": {"effort": effort.as_str()}});
+                    body["additionalModelRequestFields"] =
+                        json!({"output_config": {"effort": effort.as_str()}});
                 }
-                _ => return Err(ApiError::InvalidRequest { message: format!("unsupported Claude reasoning effort: {effort}") }),
+                _ => {
+                    return Err(ApiError::InvalidRequest {
+                        message: format!("unsupported Claude reasoning effort: {effort}"),
+                    });
+                }
             }
         }
         if let Some(format) = request.text.as_ref().and_then(|text| text.format.as_ref()) {
             body["outputConfig"] = json!({"textFormat": {"type": "json_schema", "structure": {"jsonSchema": {
                 "name": format.name, "schema": format.schema.to_string()
             }}}});
+        }
+        if body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|message| {
+                message["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|block| block.get("reasoningContent").is_some())
+            })
+        {
+            // The tool list, instructions, and context can change during a thread.
+            // Ask Claude to drop reasoning whose signature no longer matches the prefix.
+            let fields = &mut body["additionalModelRequestFields"];
+            fields["anthropic_beta"] = json!(["thinking-binding-controls-2026-08-01"]);
+            fields["thinking"] = json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}});
         }
         let path = converse_request_path(model)?;
         let encoded = EncodedJsonBody::encode(&body).map_err(|error| ApiError::InvalidRequest {
@@ -782,7 +808,7 @@ pub(crate) fn convert_message(item: &ResponseItem) -> Result<Value, String> {
                     "encrypted message content cannot be translated to Converse".to_string()
                 );
             }
-            if !matches!(role.as_str(), "user" | "assistant") {
+            if !matches!(role.as_str(), "user" | "assistant" | "system" | "developer") {
                 return Err(format!("unsupported Converse message role: {role}"));
             }
             if content.is_empty() {
@@ -798,8 +824,23 @@ pub(crate) fn convert_message(item: &ResponseItem) -> Result<Value, String> {
                     _ => Err("unsupported Converse message content".to_string()),
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            let role = if role == "developer" {
+                "system"
+            } else {
+                role.as_str()
+            };
             Ok(json!({ "role": role, "content": blocks }))
         }
+
+        ResponseItem::AgentMessage { author, content, .. } => {
+            let text = plaintext_agent_message_content(content)
+                .ok_or("Converse requires readable text for inter-agent messages")?;
+            Ok(json!({"role": "user", "content": [{"text": format!("Message from agent {author}:\n{text}")}]}))
+        }
+
+        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => Err(
+            "Claude cannot read a saved Responses compaction checkpoint. Start a new Bedrock Runtime session to switch models after compaction.".to_string(),
+        ),
 
         _ => Err(format!(
             "unsupported Codex conversation item: {}",
@@ -1001,8 +1042,7 @@ pub(crate) fn convert_messages(items: &[ResponseItem]) -> Result<Vec<Value>, Str
             } => {
                 if encrypted_content.is_some() || encrypted_function_args.is_some() {
                     return Err(
-                        "namespaced or encrypted function calls are not supported by Converse"
-                            .to_string(),
+                        "encrypted function calls are not supported by Converse".to_string()
                     );
                 }
                 let input: Value = serde_json::from_str(arguments)
@@ -1037,10 +1077,12 @@ pub(crate) fn convert_messages(items: &[ResponseItem]) -> Result<Vec<Value>, Str
             | ResponseItem::CustomToolCallOutput {
                 call_id, output, ..
             } => {
-                let content = match &output.body {
+                let mut content = match &output.body {
+                    FunctionCallOutputBody::Text(text) if text.is_empty() => Vec::new(),
                     FunctionCallOutputBody::Text(text) => vec![json!({"text": text})],
                     FunctionCallOutputBody::ContentItems(items) => items
                         .iter()
+                        .filter(|item| !matches!(item, FunctionCallOutputContentItem::InputText { text } if text.is_empty()))
                         .map(|item| match item {
                             FunctionCallOutputContentItem::InputText { text } => {
                                 Ok(json!({"text": text}))
@@ -1052,6 +1094,9 @@ pub(crate) fn convert_messages(items: &[ResponseItem]) -> Result<Vec<Value>, Str
                         })
                         .collect::<Result<Vec<_>, _>>()?,
                 };
+                if content.is_empty() {
+                    content.push(json!({"text": "(no output)"}));
+                }
                 let mut result = json!({"toolUseId": call_id, "content": content});
                 if let Some(success) = output.success {
                     result["status"] = json!(if success { "success" } else { "error" });
@@ -1120,18 +1165,140 @@ pub(crate) fn build_request<'a>(
             _ => break,
         }
     }
-    let json_messages = convert_messages(&items[message_start..])?;
+    let mut messages = Vec::new();
+    let mut pending_system = Vec::new();
+    for mut message in convert_messages(&items[message_start..])? {
+        if message["role"] == "system" {
+            if let Some(blocks) = message["content"].as_array_mut() {
+                pending_system.append(blocks);
+            }
+            continue;
+        }
+        if message["role"] == "assistant" && !pending_system.is_empty() {
+            flush_system_messages(&mut messages, &mut pending_system, &mut system)?;
+        }
+        // Developer updates before a user message apply to the next assistant turn.
+        // Converse places those updates after the corresponding user message.
+        if let Some(previous) = messages.last_mut()
+            && previous["role"] == message["role"]
+            && message["role"] == "user"
+        {
+            let blocks = message["content"]
+                .as_array_mut()
+                .ok_or("invalid message content")?;
+            previous["content"]
+                .as_array_mut()
+                .ok_or("invalid message content")?
+                .append(blocks);
+        } else {
+            messages.push(message);
+        }
+    }
+    flush_system_messages(&mut messages, &mut pending_system, &mut system)?;
+    let tools = convert_tools(tools)?;
+    preserve_historical_tool_results(&mut messages, &tools);
     let mut body = json!({
-        "messages": json_messages
+        "messages": messages
     });
     if !system.is_empty() {
         body["system"] = json!(system);
     }
     if !tools.is_empty() {
-        body["toolConfig"] = json!({"tools": convert_tools(tools)?});
+        body["toolConfig"] = json!({"tools": tools});
     }
 
     Ok((body, model_id))
+}
+
+// A tool may disappear after a model or configuration change. Keep its completed
+// call and result readable in history without advertising it as an available tool.
+fn preserve_historical_tool_results(messages: &mut [Value], tools: &[Value]) {
+    let names: std::collections::HashSet<_> = tools
+        .iter()
+        .filter_map(|tool| tool["toolSpec"]["name"].as_str())
+        .collect();
+    let mut pending_calls = std::collections::HashSet::new();
+    for index in 0..messages.len() {
+        let (through_current, remaining) = messages.split_at_mut(index + 1);
+        let message = &mut through_current[index];
+        let assistant = message["role"] == "assistant";
+        if !assistant && message["role"] != "user" {
+            continue;
+        }
+        let Some(blocks) = message["content"].as_array_mut() else {
+            continue;
+        };
+        if assistant {
+            pending_calls.clear();
+            let results: std::collections::HashSet<_> = remaining
+                .first()
+                .filter(|next| next["role"] == "user")
+                .and_then(|next| next["content"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|block| {
+                    block
+                        .pointer("/toolResult/toolUseId")
+                        .and_then(Value::as_str)
+                })
+                .collect();
+            for block in blocks {
+                let Some(call) = block.get("toolUse") else {
+                    continue;
+                };
+                if let Some(id) = call["toolUseId"].as_str()
+                    && results.contains(id)
+                    && call["name"]
+                        .as_str()
+                        .is_some_and(|name| names.contains(name))
+                {
+                    pending_calls.insert(id.to_owned());
+                } else {
+                    *block = json!({"text": format!("Previous tool call: {call}")});
+                }
+            }
+        } else {
+            for mut block in std::mem::take(blocks) {
+                if let Some(result) = block.get_mut("toolResult")
+                    && !result["toolUseId"]
+                        .as_str()
+                        .is_some_and(|id| pending_calls.remove(id))
+                {
+                    blocks.push(json!({"text": format!("Previous tool result for {}", result["toolUseId"])}));
+                    if let Some(content) = result["content"].as_array_mut() {
+                        blocks.append(content);
+                    }
+                } else {
+                    blocks.push(block);
+                }
+            }
+            // Claude requires structured results before other user content.
+            blocks.sort_by_key(|block| block.get("toolResult").is_none());
+        }
+    }
+}
+
+fn flush_system_messages(
+    messages: &mut Vec<Value>,
+    pending: &mut Vec<Value>,
+    system: &mut Vec<Value>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    match messages.last() {
+        None => system.append(pending),
+        Some(previous) if previous["role"] == "user" => {
+            messages.push(json!({"role": "system", "content": std::mem::take(pending)}));
+        }
+        Some(_) => {
+            return Err(
+                "Converse needs a user message before applying later system instructions"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Translate Responses-style function definitions into Converse tool specs.
@@ -1231,6 +1398,38 @@ mod tests {
                     "toolUseId": "call-1", "content": [{"text": "file contents"}]
                 }}]})
             ]
+        );
+    }
+
+    #[test]
+    fn preserves_tool_history_after_the_tool_is_removed() {
+        let items: Vec<ResponseItem> = serde_json::from_value(json!([
+            {"type":"message", "role":"user", "content":[{"type":"input_text", "text":"Read the file"}]},
+            {"type":"function_call", "name":"read_file", "arguments":"{\"path\":\"x\"}", "call_id":"call-1"},
+            {"type":"function_call_output", "call_id":"call-1", "output":"file contents"}
+        ])).unwrap();
+        let current_tools =
+            [json!({"type":"function", "name":"read_file", "parameters":{"type":"object"}})];
+        let (active, _) = build_request("", "test-model", &items, &current_tools).unwrap();
+        assert_eq!(
+            active["messages"][1]["content"][0]["toolUse"]["toolUseId"],
+            "call-1"
+        );
+        assert_eq!(
+            active["messages"][2]["content"][0]["toolResult"]["toolUseId"],
+            "call-1"
+        );
+        let (removed, _) = build_request("", "test-model", &items, &[]).unwrap();
+        assert!(removed.get("toolConfig").is_none());
+        assert!(
+            removed["messages"][1]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read_file")
+        );
+        assert_eq!(
+            removed["messages"][2]["content"][1]["text"],
+            "file contents"
         );
     }
 

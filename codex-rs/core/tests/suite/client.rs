@@ -114,6 +114,216 @@ const INSTALLATION_ID_FILENAME: &str = "installation_id";
 const TEST_WINDOW_ID: &str = "test-thread:0";
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
+fn bedrock_event_stream(events: &[(&str, serde_json::Value)]) -> anyhow::Result<Vec<u8>> {
+    use aws_smithy_eventstream::frame::write_message_to;
+    use aws_smithy_types::event_stream::Header;
+    use aws_smithy_types::event_stream::HeaderValue;
+    use aws_smithy_types::event_stream::Message;
+
+    let mut bytes = Vec::new();
+    for (kind, body) in events {
+        let message = Message::new(body.to_string())
+            .add_header(Header::new(
+                ":message-type",
+                HeaderValue::String("event".into()),
+            ))
+            .add_header(Header::new(
+                ":event-type",
+                HeaderValue::String((*kind).to_string().into()),
+            ));
+        write_message_to(&message, &mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bedrock_runtime_switches_models_in_one_session() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    const GPT: &str = "global.openai.gpt-6.2-sol";
+    const CLAUDE: &str = "eu.anthropic.claude-sonnet-5-5";
+    const GROK: &str = "global.xai.grok-4.7";
+    let server = start_mock_server().await;
+    let base_url = format!("{}/openai/v1", server.uri());
+    let test = test_codex()
+        .with_auth(CodexAuth::BedrockApiKey(BedrockApiKeyAuth {
+            api_key: "test-bedrock-key".to_string(),
+            region: "eu-west-2".to_string(),
+        }))
+        .with_model(GPT)
+        .with_config(move |config| {
+            config.model_provider_id = AMAZON_BEDROCK_RUNTIME_PROVIDER_ID.to_string();
+            config.model_provider = ModelProviderInfo::create_amazon_bedrock_runtime_provider(None);
+            config.model_provider.base_url = Some(base_url);
+            config.model_catalog = None;
+            config.update_plan_enabled = true;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    for (model, prompt, answer, id) in [
+        (GPT, "first prompt", "from GPT", "gpt"),
+        (GROK, "third prompt", "from Grok", "grok"),
+        (GPT, "fourth prompt", "back to GPT", "gpt-back"),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/openai/v1/responses"))
+            .and(wiremock::matchers::body_partial_json(
+                json!({"model": model}),
+            ))
+            .and(body_string_contains(prompt))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                sse(vec![
+                    ev_reasoning_item(&format!("rs_{id}"), &[], &[]),
+                    ev_assistant_message(&format!("msg_{id}"), answer),
+                    ev_completed(id),
+                ]),
+                "text/event-stream",
+            ))
+            .with_priority(if id == "gpt-back" { 1 } else { 5 })
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let claude_path = format!("/model/{CLAUDE}/converse-stream");
+    let usage = json!({"usage": {"inputTokens": 5, "outputTokens": 5, "totalTokens": 10}});
+    let tool_events = bedrock_event_stream(&[
+        ("messageStart", json!({"role": "assistant"})),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"text": "working"}}}),
+        ),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"reasoningContent": {"signature": "claude-test-signature"}}}),
+        ),
+        ("contentBlockStop", json!({"contentBlockIndex": 0})),
+        (
+            "contentBlockStart",
+            json!({"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "tool-claude", "name": "update_plan"}}}),
+        ),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 1, "delta": {"toolUse": {"input": r#"{"plan":[{"step":"Check the handoff","status":"completed"}]}"#}}}),
+        ),
+        ("contentBlockStop", json!({"contentBlockIndex": 1})),
+        ("messageStop", json!({"stopReason": "tool_use"})),
+        ("metadata", usage.clone()),
+    ])?;
+    Mock::given(method("POST"))
+        .and(path(claude_path.as_str()))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(tool_events, "application/vnd.amazon.eventstream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let claude_events = bedrock_event_stream(&[
+        ("messageStart", json!({"role": "assistant"})),
+        (
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"text": "from Claude"}}),
+        ),
+        ("contentBlockStop", json!({"contentBlockIndex": 0})),
+        ("messageStop", json!({"stopReason": "end_turn"})),
+        ("metadata", usage),
+    ])?;
+    Mock::given(method("POST"))
+        .and(path(claude_path.as_str()))
+        .and(body_string_contains("\"toolResult\""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(claude_events, "application/vnd.amazon.eventstream"),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    test.submit_text_turn("first prompt").await?;
+    for (model, prompt) in [
+        (CLAUDE, "second prompt"),
+        (GROK, "third prompt"),
+        (GPT, "fourth prompt"),
+    ] {
+        core_test_support::submit_thread_settings(
+            &test.codex,
+            ThreadSettingsOverrides {
+                model: Some(model.to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        test.submit_text_turn(prompt).await?;
+    }
+    let requests = server.received_requests().await.expect("recorded requests");
+    let claude_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path() == claude_path)
+        .collect();
+    assert_eq!(claude_requests.len(), 2);
+    let body: serde_json::Value = serde_json::from_slice(&claude_requests[0].body)?;
+    let messages = body["messages"].as_array().expect("Claude messages");
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["content"].to_string().contains("from GPT"))
+    );
+    assert!(messages.iter().any(|message| message["role"] == "system"
+        && message["content"].to_string().contains("<model_switch>")));
+    assert!(!body.to_string().contains("reasoningContent"));
+    assert!(body.get("toolConfig").is_some());
+    let follow_up: serde_json::Value = serde_json::from_slice(&claude_requests[1].body)?;
+    assert!(follow_up["messages"].to_string().contains("Plan updated"));
+    assert!(
+        follow_up["messages"]
+            .to_string()
+            .contains("claude-test-signature")
+    );
+    assert_eq!(
+        follow_up.pointer(
+            "/additionalModelRequestFields/thinking/block_binding/prefix_mismatch_behavior"
+        ),
+        Some(&json!("drop_block"))
+    );
+    for (prompt, expected_answers) in [
+        ("third prompt", &["from GPT", "from Claude"][..]),
+        (
+            "fourth prompt",
+            &["from GPT", "from Claude", "from Grok"][..],
+        ),
+    ] {
+        let request = requests
+            .iter()
+            .find(|request| {
+                request.url.path() == "/openai/v1/responses"
+                    && String::from_utf8_lossy(&request.body).contains(prompt)
+            })
+            .expect("Responses request");
+        let json: serde_json::Value = serde_json::from_slice(&request.body)?;
+        let input = json["input"].as_array().expect("Responses input");
+        let history = serde_json::to_string(input)?;
+        for answer in expected_answers {
+            assert!(history.contains(answer));
+        }
+        assert!(history.contains("Plan updated"));
+        assert!(!history.contains("claude-test-signature"));
+        let reasoning_ids: Vec<_> = input
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .map(|item| item["id"].as_str())
+            .collect();
+        if prompt == "fourth prompt" {
+            assert_eq!(reasoning_ids, [Some("rs_gpt")]);
+        } else {
+            assert!(reasoning_ids.is_empty());
+            assert!(json["tools"].is_array());
+            assert!(input.iter().all(|item| item["type"] != "additional_tools"));
+        }
+    }
+    server.verify().await;
+    Ok(())
+}
+
 #[test_case::test_case(false, false)]
 #[test_case::test_case(false, true)]
 #[test_case::test_case(true, false)]

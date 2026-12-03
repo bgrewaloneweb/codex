@@ -1220,10 +1220,23 @@ impl ModelClient {
         effort: Option<ReasoningEffortConfig>,
         summary: ReasoningSummaryConfig,
     ) -> Reasoning {
-        Reasoning {
-            effort: effort
+        let effort = effort
+            .or_else(|| model_info.default_reasoning_level.clone())
+            .map(|effort| model_info.resolve_reasoning_effort(effort));
+        let effort = if uses_bedrock_claude_or_grok(self.state.provider.info(), model_info) {
+            effort
+                .filter(|effort| {
+                    model_info
+                        .supported_reasoning_levels
+                        .iter()
+                        .any(|preset| &preset.effort == effort)
+                })
                 .or_else(|| model_info.default_reasoning_level.clone())
-                .map(|effort| model_info.resolve_reasoning_effort(effort)),
+        } else {
+            effort
+        };
+        Reasoning {
+            effort,
             summary: (self.state.provider.capabilities().reasoning_summaries
                 && model_info.supports_reasoning_summary_parameter
                 && summary != ReasoningSummaryConfig::None)
@@ -1248,6 +1261,14 @@ impl ModelClient {
         include_internal: bool,
     ) -> Result<ResponsesApiRequest> {
         let mut input = prompt.get_formatted_input_for_request(model_info);
+        if self.state.provider.info().is_amazon_bedrock_runtime() {
+            input.retain_mut(|item| bedrock_history_item_for_request(item, &model_info.slug));
+        }
+        if uses_bedrock_claude_or_grok(self.state.provider.info(), model_info) {
+            // The current tool catalog travels with Claude and Grok requests. Historical
+            // declarations may include tools that have since been removed.
+            input.retain(|item| !matches!(item, ResponseItem::AdditionalTools { .. }));
+        }
         if !self.reasoning_effort_override_enabled(model_info) {
             // Unsupported models and disabled overrides must also accept saved history.
             // Filter only the request copy; persisted history remains unchanged.
@@ -2295,6 +2316,13 @@ impl ResponsesHttpExecutor<'_> {
                         client: Arc::clone(&self.client.state),
                         interceptors,
                         continuation: None,
+                        bedrock_runtime_model: self
+                            .client
+                            .state
+                            .provider
+                            .info()
+                            .is_amazon_bedrock_runtime()
+                            .then(|| model_info.slug.clone()),
                     });
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2726,6 +2754,7 @@ impl ModelClientSession {
                 client: Arc::clone(&self.client.state),
                 interceptors,
                 continuation: Some(last_response_tx),
+                bedrock_runtime_model: None,
             };
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(Box::new(stream)));
@@ -3032,6 +3061,48 @@ pub(crate) struct OpenedModelResponse {
     client: Arc<ModelClientState>,
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     continuation: Option<oneshot::Sender<LastResponse>>,
+    bedrock_runtime_model: Option<String>,
+}
+
+const BEDROCK_REASONING_MODEL_PREFIX: &str = "codex-bedrock-model-v1:";
+
+pub(crate) fn uses_bedrock_claude_or_grok(provider: &ModelProviderInfo, model: &ModelInfo) -> bool {
+    provider.is_amazon_bedrock_runtime()
+        && (model.wire_api.unwrap_or(provider.wire_api) == WireApi::Converse
+            || model.slug.ends_with(".xai.grok-4.7"))
+}
+
+fn bind_bedrock_reasoning(item: &mut ResponseItem, model: &str) {
+    if let ResponseItem::Reasoning {
+        encrypted_content: Some(content),
+        ..
+    } = item
+    {
+        let binding = serde_json::json!([model, content]);
+        *content = format!("{BEDROCK_REASONING_MODEL_PREFIX}{binding}");
+    }
+}
+
+fn bedrock_history_item_for_request(item: &mut ResponseItem, model: &str) -> bool {
+    let ResponseItem::Reasoning {
+        encrypted_content, ..
+    } = item
+    else {
+        return true;
+    };
+    let Some((owner, content)) = encrypted_content
+        .as_deref()
+        .and_then(|content| content.strip_prefix(BEDROCK_REASONING_MODEL_PREFIX))
+        .and_then(|binding| serde_json::from_str::<(String, String)>(binding).ok())
+    else {
+        // Legacy reasoning has no model provenance. It cannot be safely replayed.
+        return false;
+    };
+    if owner != model {
+        return false;
+    }
+    *encrypted_content = Some(content);
+    true
 }
 
 impl OpenedModelResponse {
@@ -3067,6 +3138,15 @@ impl OpenedModelResponse {
             self.stream.boxed()
         };
         let events = crate::model_request::intercept_stream(provider_stream, self.interceptors);
+        let bedrock_runtime_model = self.bedrock_runtime_model;
+        let events = events.map(move |mut event| {
+            if let Some(model) = &bedrock_runtime_model
+                && let Ok(ResponseEvent::OutputItemDone(item)) = &mut event
+            {
+                bind_bedrock_reasoning(item, model);
+            }
+            event
+        });
         let mut stream = map_response_events(
             request_id,
             events,
