@@ -569,6 +569,14 @@ impl ModelProvider for ConfiguredModelProvider {
     }
 
     fn approval_review_preferred_model(&self) -> &'static str {
+        if let Some(model) = self
+            .info
+            .base_url
+            .as_deref()
+            .and_then(crate::direct_catalog::preferred_model)
+        {
+            return model;
+        }
         if self
             .auth_manager
             .as_ref()
@@ -579,6 +587,22 @@ impl ModelProvider for ConfiguredModelProvider {
         } else {
             DEFAULT_APPROVAL_REVIEW_PREFERRED_MODEL
         }
+    }
+
+    fn memory_extraction_preferred_model(&self) -> &'static str {
+        self.info
+            .base_url
+            .as_deref()
+            .and_then(crate::direct_catalog::preferred_model)
+            .unwrap_or(DEFAULT_MEMORY_EXTRACTION_PREFERRED_MODEL)
+    }
+
+    fn memory_consolidation_preferred_model(&self) -> &'static str {
+        self.info
+            .base_url
+            .as_deref()
+            .and_then(crate::direct_catalog::preferred_model)
+            .unwrap_or(DEFAULT_MEMORY_CONSOLIDATION_PREFERRED_MODEL)
     }
 
     fn auth_manager(&self) -> Option<Arc<AuthManager>> {
@@ -732,6 +756,19 @@ impl ModelProvider for ConfiguredModelProvider {
                 self.auth_manager.clone(),
                 model_catalog,
                 codex_models_manager::ModelOrigin::ExplicitConfig,
+            ));
+        }
+        if self.info.model_catalog_url.is_none()
+            && let Some(catalog) = self
+                .info
+                .base_url
+                .as_deref()
+                .and_then(crate::direct_catalog::catalog)
+        {
+            return Arc::new(StaticModelsManager::new(
+                self.auth_manager.clone(),
+                catalog,
+                codex_models_manager::ModelOrigin::Bundled,
             ));
         }
         let endpoint = Arc::new(

@@ -3913,6 +3913,14 @@ fn encrypted_compactions_use_replay_cache_estimate() {
 }
 
 #[test]
+fn anthropic_search_replay_contributes_to_history_estimates() {
+    let item: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "web_search_call", "encrypted_content": format!("anthropic-messages-web-search:{}", "a".repeat(4000))
+    })).expect("search item");
+    assert!(estimate_item_token_count(&item) >= 900);
+}
+
+#[test]
 fn encrypted_function_output_uses_plaintext_byte_estimate() {
     let encrypted_content = "A".repeat(1_868);
     let item = ResponseItem::FunctionCallOutput {

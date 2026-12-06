@@ -1,4 +1,6 @@
 pub(crate) mod converse;
+mod direct_anthropic;
+mod direct_xai;
 pub(crate) mod images;
 pub(crate) mod memories;
 pub(crate) mod models;

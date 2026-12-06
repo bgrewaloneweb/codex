@@ -118,6 +118,72 @@ fn test_model_client(session_source: SessionSource) -> ModelClient {
     test_model_client_with_ids(ThreadId::new(), session_source, thread_context_ids())
 }
 
+#[test]
+fn direct_search_history_is_preserved_only_for_direct_adapters() {
+    for (base, expected) in [
+        ("https://api.anthropic.com/v1", "preserved"),
+        ("https://api.x.ai/v1", "preserved"),
+        ("https://example.com/v1", "removed"),
+        ("https://api.openai.com/v1", "removed"),
+    ] {
+        let mut client = test_model_client(SessionSource::Cli);
+        let provider = if base == "https://api.openai.com/v1" {
+            ModelProviderInfo::create_openai_provider(Some(base.to_string()))
+        } else {
+            create_oss_provider_with_base_url(base, WireApi::Responses)
+        };
+        Arc::get_mut(&mut client.state).unwrap().provider =
+            create_model_provider(provider, /*auth_manager*/ None);
+        let item: ResponseItem = serde_json::from_value(json!({
+            "type":"web_search_call", "id":"search-1", "status":"completed",
+            "encrypted_content":"anthropic-messages-web-search:{\"type\":\"web_search_tool_result\"}"
+        })).unwrap();
+        let message: ResponseItem = serde_json::from_value(json!({
+            "type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"answer [source](https://example.com)", "annotations":[{"type":"anthropic-messages-citation", "citation":{"encrypted_index":"private"}}]}]
+        })).unwrap();
+        let prompt = Prompt {
+            input: vec![item, message],
+            ..Default::default()
+        };
+        let metadata = test_responses_metadata_for_client(
+            &client,
+            None,
+            format!("{}:0", client.state.thread_id),
+            None,
+            TestCodexResponsesRequestKind::Turn,
+        );
+        let request = client
+            .build_responses_request(
+                &prompt,
+                &test_model_info(),
+                None,
+                codex_protocol::config_types::ReasoningSummary::None,
+                None,
+                &metadata,
+                false,
+            )
+            .unwrap();
+        let search = request.input.iter().find_map(|item| match item {
+            ResponseItem::WebSearchCall {
+                encrypted_content, ..
+            } => Some(encrypted_content),
+            _ => None,
+        });
+        match expected {
+            "preserved" => assert!(search.is_some_and(Option::is_some), "{base}"),
+            "removed" => assert!(search.is_none(), "{base}"),
+            "cleared" => assert!(search.is_some_and(Option::is_none), "{base}"),
+            _ => unreachable!(),
+        }
+        let body = serde_json::to_string(&request.input).unwrap();
+        assert_eq!(
+            body.contains("encrypted_index"),
+            base == "https://api.anthropic.com/v1"
+        );
+        assert!(body.contains("answer [source](https://example.com)"));
+    }
+}
+
 fn test_model_client_with_ids(
     thread_id: ThreadId,
     session_source: SessionSource,
@@ -2910,6 +2976,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
         client: Arc::clone(&test_model_client(SessionSource::Cli).state),
         interceptors: vec![Box::new(ReplaceOutput)],
         continuation: Some(last_response_tx),
+        bedrock_runtime_model: None,
     }
     .into_raw_stream()?;
     let mut delivered = Vec::new();

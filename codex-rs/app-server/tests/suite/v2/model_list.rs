@@ -41,6 +41,51 @@ use wiremock::matchers::path;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 const INVALID_REQUEST_ERROR_CODE: i64 = -32600;
 
+#[tokio::test]
+async fn direct_provider_model_lists_are_provider_specific() -> Result<()> {
+    let home = TempDir::new()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+model_provider = "direct-xai"
+[model_providers.direct-xai]
+name = "xAI"
+base_url = "https://api.x.ai/v1"
+[model_providers.direct-anthropic]
+name = "Anthropic"
+base_url = "https://api.anthropic.com/v1"
+"#,
+    )?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    for (provider, expected) in [
+        (
+            "direct-anthropic",
+            vec!["claude-sonnet-5.5", "claude-opus-5.5"],
+        ),
+        ("direct-xai", vec!["grok-4.7"]),
+    ] {
+        let id = server
+            .send_list_models_request(ModelListParams {
+                model_provider: Some(provider.into()),
+                ..Default::default()
+            })
+            .await?;
+        let response: ModelListResponse = server.read_response(id).await?;
+        assert_eq!(
+            response
+                .data
+                .iter()
+                .map(|model| model.model.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    Ok(())
+}
+
 #[test_case(None, None, true; "default on")]
 #[test_case(None, Some(false), true; "app rollback")]
 #[test_case(None, Some(true), true; "app rollout")]

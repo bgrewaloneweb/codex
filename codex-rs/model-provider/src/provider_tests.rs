@@ -843,6 +843,38 @@ async fn amazon_bedrock_provider_creates_static_models_manager() {
 }
 
 #[tokio::test]
+async fn direct_provider_manager_lists_its_own_models() {
+    for (base, expected) in [
+        (
+            "https://api.anthropic.com/v1",
+            vec!["claude-sonnet-5.5", "claude-opus-5.5"],
+        ),
+        ("https://api.x.ai/v1", vec!["grok-4.7"]),
+    ] {
+        let info = create_oss_provider_with_base_url(base, WireApi::Responses);
+        let provider = create_model_provider(info, None);
+        assert_eq!(provider.approval_review_preferred_model(), expected[0]);
+        assert_eq!(provider.memory_extraction_preferred_model(), expected[0]);
+        assert_eq!(provider.memory_consolidation_preferred_model(), expected[0]);
+        let manager = provider.models_manager_without_cache(None);
+        let models = manager
+            .raw_model_catalog(
+                RefreshStrategy::Online,
+                HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            )
+            .await;
+        assert_eq!(
+            models
+                .models
+                .iter()
+                .map(|model| model.slug.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn configured_bedrock_catalog_preserves_service_tiers() {
     let mut configured_model = codex_models_manager::bundled_models_response()
         .expect("bundled models should parse")

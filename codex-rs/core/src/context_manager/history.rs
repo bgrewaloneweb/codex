@@ -1522,8 +1522,21 @@ fn estimate_response_item_model_visible_bytes(
         ResponseItem::ToolSearchCall { arguments, .. } => json_content_bytes(arguments),
         ResponseItem::ToolSearchOutput { tools, .. } => json_content_bytes(tools),
         ResponseItem::LocalShellCall { action, .. } => json_content_bytes(action),
-        ResponseItem::WebSearchCall { action, .. } => {
-            action.as_ref().map(json_content_bytes).unwrap_or_default()
+        ResponseItem::WebSearchCall {
+            action,
+            encrypted_content,
+            ..
+        } => {
+            let search_content = encrypted_content
+                .as_deref()
+                .and_then(|value| value.strip_prefix("anthropic-messages-web-search:"))
+                .map(text_bytes)
+                .unwrap_or_default();
+            action
+                .as_ref()
+                .map(json_content_bytes)
+                .unwrap_or_default()
+                .saturating_add(search_content)
         }
         ResponseItem::ImageGenerationCall {
             revised_prompt,

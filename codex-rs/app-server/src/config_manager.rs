@@ -544,9 +544,9 @@ impl ConfigManager {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
         });
-        if let Some(saved) = saved_provider {
-            typesafe_overrides.model_provider = Some(saved.to_owned());
-        }
+        typesafe_overrides.model_provider = requested_provider
+            .clone()
+            .or_else(|| saved_provider.map(str::to_owned));
         self.load_with_validation(
             &self.current_cli_overrides(),
             request_overrides,
@@ -585,14 +585,6 @@ impl ConfigManager {
                             },
                         ));
                     }
-                }
-                if let Some(saved) = saved_provider
-                    && saved != requested_provider
-                {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("Cannot change this thread's model provider from `{saved}` to `{requested_provider}` on resume."),
-                    ));
                 }
                 Ok(())
             },

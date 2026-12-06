@@ -91,6 +91,7 @@ use codex_protocol::auth::AuthMode;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::config_types::Verbosity as VerbosityConfig;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::ToolResultBody;
 use codex_protocol::openai_models::ModelInfo;
@@ -1287,6 +1288,75 @@ impl ModelClient {
             });
         }
         let is_openai = self.state.provider.info().is_openai();
+        let direct_anthropic = self
+            .state
+            .provider
+            .info()
+            .base_url
+            .as_deref()
+            .and_then(|base| url::Url::parse(base).ok())
+            .is_some_and(|url| url.host_str() == Some("api.anthropic.com"));
+        let direct_xai = self
+            .state
+            .provider
+            .info()
+            .base_url
+            .as_deref()
+            .and_then(|base| url::Url::parse(base).ok())
+            .is_some_and(|url| {
+                url.host_str()
+                    .is_some_and(|host| host == "api.x.ai" || host.ends_with(".api.x.ai"))
+            });
+        if !direct_anthropic {
+            input.retain_mut(|item| {
+                if let ResponseItem::Message { content, .. } = item {
+                    for block in content {
+                        if let ContentItem::OutputText {
+                            annotations: Some(annotations),
+                            ..
+                        } = block
+                        {
+                            annotations.retain(|entry| {
+                                !entry["type"].as_str().is_some_and(|kind| {
+                                    kind.starts_with("anthropic-messages-citation")
+                                })
+                            });
+                        }
+                    }
+                }
+                if !direct_xai
+                    && let ResponseItem::WebSearchCall {
+                        encrypted_content: Some(content),
+                        action,
+                        ..
+                    } = item
+                    && content.starts_with("anthropic-messages-web-search:")
+                {
+                    if let Some(action) = action {
+                        let text = format!(
+                            "Previous web search action: {}",
+                            serde_json::to_string(action).unwrap_or_default()
+                        );
+                        *item = ResponseItem::Message {
+                            id: None,
+                            encrypted_content: None,
+                            status: None,
+                            role: "assistant".into(),
+                            content: vec![ContentItem::OutputText {
+                                text,
+                                annotations: None,
+                                logprobs: None,
+                            }],
+                            phase: None,
+                            internal_chat_message_metadata_passthrough: None,
+                        };
+                        return true;
+                    }
+                    return false;
+                }
+                true
+            });
+        }
         let request_ids = self.state.context_ids.request_ids(self.state.thread_id);
         let mut prefix = Vec::new();
         let tools = if model_info.use_responses_lite {
@@ -1321,12 +1391,20 @@ impl ModelClient {
         if !is_openai {
             for item in &mut input {
                 item.clear_internal_chat_message_metadata_passthrough();
-                if !matches!(
-                    item,
-                    ResponseItem::Reasoning { .. }
-                        | ResponseItem::Compaction { .. }
-                        | ResponseItem::ContextCompaction { .. }
-                ) {
+                let anthropic_search = (direct_anthropic || direct_xai)
+                    && matches!(
+                        item,
+                        ResponseItem::WebSearchCall { encrypted_content: Some(content), .. }
+                            if content.starts_with("anthropic-messages-web-search:")
+                    );
+                if !anthropic_search
+                    && !matches!(
+                        item,
+                        ResponseItem::Reasoning { .. }
+                            | ResponseItem::Compaction { .. }
+                            | ResponseItem::ContextCompaction { .. }
+                    )
+                {
                     item.clear_encrypted_content();
                 }
                 if let ResponseItem::FunctionCall {

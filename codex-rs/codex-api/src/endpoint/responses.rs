@@ -97,8 +97,67 @@ impl<T: HttpTransport> ResponsesClient<T> {
             tool_results,
             turn_state,
         } = options;
-        let body = EncodedJsonBody::encode(&request)
-            .map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
+        let anthropic = url::Url::parse(&self.session.provider().base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(|host| host == "api.anthropic.com"))
+            .unwrap_or(false);
+        if anthropic {
+            if !tool_results.is_empty() {
+                return Err(ApiError::InvalidRequest { message: "private connector tool results are not supported by the direct Anthropic provider".into() });
+            }
+            let (body, tools) = super::direct_anthropic::prepare(&request)?;
+            let encoded = EncodedJsonBody::encode(&body).map_err(|e| {
+                ApiError::Stream(format!("failed to encode Anthropic request: {e}"))
+            })?;
+            on_encoded(encoded.shared_bytes());
+            let mut headers = extra_headers;
+            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            let response = self
+                .session
+                .stream_encoded_json_with(
+                    Method::POST,
+                    "/messages",
+                    headers,
+                    Some(encoded),
+                    |req| {
+                        req.headers.insert(
+                            http::header::ACCEPT,
+                            HeaderValue::from_static("text/event-stream"),
+                        );
+                    },
+                )
+                .await?;
+            return Ok(super::direct_anthropic::stream(
+                response,
+                self.session.provider().stream_idle_timeout,
+                tools,
+            ));
+        }
+        let xai = url::Url::parse(&self.session.provider().base_url)
+            .ok()
+            .and_then(|url| {
+                url.host_str()
+                    .map(|host| host == "api.x.ai" || host.ends_with(".api.x.ai"))
+            })
+            .unwrap_or(false);
+        if xai && !tool_results.is_empty() {
+            return Err(ApiError::InvalidRequest {
+                message:
+                    "private connector tool results are not supported by the direct xAI provider"
+                        .into(),
+            });
+        }
+        let (body, tool_map) = if xai {
+            let mut value = serde_json::to_value(&request).map_err(|e| {
+                ApiError::Stream(format!("failed to encode responses request: {e}"))
+            })?;
+            let map = super::direct_xai::prepare_request(&mut value)?;
+            (EncodedJsonBody::encode(&value), Some(map))
+        } else {
+            (EncodedJsonBody::encode(&request), None)
+        };
+        let body =
+            body.map_err(|e| ApiError::Stream(format!("failed to encode responses request: {e}")))?;
 
         on_encoded(body.shared_bytes());
         let mut headers = extra_headers;
@@ -131,11 +190,18 @@ impl<T: HttpTransport> ResponsesClient<T> {
                     ..
                 })) if headers.get(http::header::LOCATION).is_some_and(|location| !location.is_empty())
             ) {
-                return stream;
+                return stream.map(|stream| match tool_map {
+                    Some(map) => super::direct_xai::map_stream(stream, map),
+                    None => stream,
+                });
             }
         }
         self.stream_encoded(body, headers, compression, turn_state)
             .await
+            .map(|stream| match tool_map {
+                Some(map) => super::direct_xai::map_stream(stream, map),
+                None => stream,
+            })
     }
 
     #[instrument(

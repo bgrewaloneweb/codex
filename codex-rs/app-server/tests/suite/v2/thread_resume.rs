@@ -7131,3 +7131,41 @@ async fn thread_resume_recovers_after_provider_configuration_is_restored() -> Re
     assert_eq!(resumed.model, "gpt-5.2-codex");
     Ok(())
 }
+
+#[test_case::test_case(false; "config_override")]
+#[test_case::test_case(true; "typed_override")]
+#[tokio::test]
+async fn thread_resume_allows_explicit_provider_change(typed_override: bool) -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let home = TempDir::new()?;
+    mock_responses_config(&server.uri()).write(home.path())?;
+    let config_path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    std::fs::write(
+        &config_path,
+        format!(
+            "{config}\n[model_providers.old_provider]\nname = 'Original provider'\nbase_url = '{}/v1'\n",
+            server.uri()
+        ),
+    )?;
+    let thread_id = create_saved_gateway_rollout(home.path())?;
+    let mut client = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let id = client
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            model: Some("gpt-5.2-codex".into()),
+            model_provider: typed_override.then(|| "mock_provider".into()),
+            config: (!typed_override).then(|| {
+                std::collections::HashMap::from([("model_provider".into(), json!("mock_provider"))])
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let resumed: ThreadResumeResponse = client.read_response(id).await?;
+    assert_eq!(resumed.model_provider, "mock_provider");
+    assert_eq!(resumed.thread.id, thread_id);
+    Ok(())
+}

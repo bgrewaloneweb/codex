@@ -224,20 +224,20 @@ enum OutputBlock {
 
 /// Reassembles Bedrock content blocks while emitting Codex's incremental events.
 #[derive(Default)]
-struct ConverseStreamAssembler {
+pub(super) struct ConverseStreamAssembler {
     lifecycle: ConverseEventConverter,
     active: Option<(u64, OutputBlock)>,
     tools: HashMap<String, ToolIdentity>,
 }
 
 #[derive(Clone, Debug)]
-struct ToolIdentity {
-    name: String,
-    namespace: Option<String>,
-    custom: bool,
+pub(super) struct ToolIdentity {
+    pub(super) name: String,
+    pub(super) namespace: Option<String>,
+    pub(super) custom: bool,
 }
 
-fn tool_wire_name(namespace: Option<&str>, name: &str) -> Result<String, String> {
+pub(super) fn tool_wire_name(namespace: Option<&str>, name: &str) -> Result<String, String> {
     let result = match namespace {
         Some(namespace) => format!("{namespace}__{name}"),
         None => name.to_string(),
@@ -260,7 +260,7 @@ fn tool_wire_name(namespace: Option<&str>, name: &str) -> Result<String, String>
     Ok(result)
 }
 
-fn tool_map(tools: &[Value]) -> Result<HashMap<String, ToolIdentity>, String> {
+pub(super) fn tool_map(tools: &[Value]) -> Result<HashMap<String, ToolIdentity>, String> {
     fn add(
         map: &mut HashMap<String, ToolIdentity>,
         tool: &Value,
@@ -331,7 +331,7 @@ fn assistant_tool(name: &str, call_id: &str, arguments: &str) -> ResponseItem {
     }
 }
 
-fn mapped_tool(
+pub(super) fn mapped_tool(
     identity: &ToolIdentity,
     call_id: &str,
     arguments: &str,
@@ -366,7 +366,18 @@ fn mapped_tool(
 }
 
 impl ConverseStreamAssembler {
-    fn convert(&mut self, event_type: &str, payload: &Value) -> Result<Vec<ResponseEvent>, String> {
+    pub(super) fn new(tools: HashMap<String, ToolIdentity>) -> Self {
+        Self {
+            tools,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn convert(
+        &mut self,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<Vec<ResponseEvent>, String> {
         match event_type {
             "contentBlockStart" => {
                 if !self.lifecycle.started
@@ -839,7 +850,7 @@ pub(crate) fn convert_message(item: &ResponseItem) -> Result<Value, String> {
         }
 
         ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => Err(
-            "Claude cannot read a saved Responses compaction checkpoint. Start a new Bedrock Runtime session to switch models after compaction.".to_string(),
+            "Claude cannot read this provider-specific compaction checkpoint. Resume with the original provider or start a new session.".to_string(),
         ),
 
         _ => Err(format!(
