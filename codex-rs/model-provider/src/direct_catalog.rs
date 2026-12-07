@@ -1,6 +1,52 @@
 //! Bundled model metadata for the native xAI and Anthropic endpoints.
 
+use std::collections::HashMap;
+
+use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::openai_models::{ModelVisibility, ModelsResponse, WireApi};
+
+/// A configured native xAI or Anthropic provider whose models a session may switch to,
+/// even though the session started with a different provider.
+#[derive(Debug, Clone)]
+pub struct SwitchableProvider {
+    pub id: String,
+    pub info: ModelProviderInfo,
+    pub catalog: ModelsResponse,
+}
+
+/// The bundled catalog of a native xAI or Anthropic provider, unless the provider
+/// configures its own catalog.
+pub fn direct_provider_catalog(info: &ModelProviderInfo) -> Option<ModelsResponse> {
+    if info.model_catalog_url.is_some() {
+        return None;
+    }
+    info.base_url.as_deref().and_then(catalog)
+}
+
+/// Configured native providers, other than `active_provider_id`, that can serve requests now.
+/// A provider is listed only when its credential is available, so the picker never offers a
+/// model that would fail authentication. Results are ordered by provider id.
+pub fn switchable_providers(
+    providers: &HashMap<String, ModelProviderInfo>,
+    active_provider_id: &str,
+) -> Vec<SwitchableProvider> {
+    let mut switchable: Vec<_> = providers
+        .iter()
+        .filter(|(id, _)| id.as_str() != active_provider_id)
+        .filter(|(_, info)| {
+            info.experimental_bearer_token.is_some() || matches!(info.api_key(), Ok(Some(_)))
+        })
+        .filter_map(|(id, info)| {
+            direct_provider_catalog(info).map(|catalog| SwitchableProvider {
+                id: id.clone(),
+                info: info.clone(),
+                catalog,
+            })
+        })
+        .collect();
+    switchable.sort_by(|left, right| left.id.cmp(&right.id));
+    switchable
+}
 
 pub(crate) fn preferred_model(base_url: &str) -> Option<&'static str> {
     let url = url::Url::parse(base_url).ok()?;

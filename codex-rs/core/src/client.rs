@@ -722,6 +722,47 @@ impl ModelClient {
         }
     }
 
+    /// A client with this session's request settings that sends requests to `provider`.
+    /// Transport caches start empty because they belong to the previous provider.
+    pub(crate) fn with_provider(&self, provider: SharedModelProvider) -> Self {
+        let state = &self.state;
+        let codex_api_key_env_enabled = provider
+            .auth_manager()
+            .as_ref()
+            .is_some_and(|manager| manager.codex_api_key_env_enabled());
+        let mut client = self.clone();
+        client.state = Arc::new(ModelClientState {
+            thread_id: state.thread_id,
+            context_ids: state.context_ids.clone(),
+            auth_env_telemetry: collect_auth_env_telemetry(
+                provider.info(),
+                codex_api_key_env_enabled,
+            ),
+            include_attestation: provider.supports_attestation(),
+            provider,
+            workspace_routing: state.workspace_routing.clone(),
+            session_source: state.session_source.clone(),
+            originator: state.originator.clone(),
+            model_verbosity: state.model_verbosity,
+            content_item_kinds_enabled: state.content_item_kinds_enabled,
+            reasoning_effort_override_enabled: state.reasoning_effort_override_enabled,
+            enable_request_compression: state.enable_request_compression,
+            include_timing_metrics: state.include_timing_metrics,
+            beta_features_header: state.beta_features_header.clone(),
+            concurrent_reasoning_summaries_enabled: state.concurrent_reasoning_summaries_enabled,
+            output_token_replay_enabled: state.output_token_replay_enabled,
+            attestation_provider: state.attestation_provider.clone(),
+            disable_websockets: AtomicBool::new(false),
+            agent_identity_session_fallback: AgentIdentitySessionFallback::default(),
+            cached_websocket_session: StdMutex::new(WebsocketSession::default()),
+            last_inference_tools: StdMutex::new(None),
+        });
+        // Access programs are resolved for the session's own provider.
+        client.api_key_cyber_access_programs =
+            cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider;
+        client
+    }
+
     pub(crate) fn with_executed_tool_calls(mut self, recorder: ExecutedToolCalls) -> Self {
         self.executed_tool_calls = Some(recorder);
         self
@@ -1830,6 +1871,11 @@ impl Drop for ModelClientSession {
 }
 
 impl ModelClientSession {
+    /// Whether this session sends requests through `client`.
+    pub(crate) fn uses_client(&self, client: &ModelClient) -> bool {
+        Arc::ptr_eq(&self.client.state, &client.state)
+    }
+
     pub(crate) fn inference_tools_changed(&self, tools: &Arc<[ToolSpec]>) -> bool {
         let previous = self
             .client

@@ -263,8 +263,12 @@ pub(crate) async fn run_turn(
     // Record results from hooks that finished after the previous turn before this turn's user prompt.
     drain_async_hook_results(&sess, &turn_context, /*before_user_prompt*/ true).await;
 
-    let mut client_session =
-        prewarmed_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
+    // A model switch can move this turn to another provider. A session prewarmed for the
+    // previous provider cannot serve it.
+    let turn_client = sess.model_client_for(&turn_context.provider);
+    let mut client_session = prewarmed_client_session
+        .filter(|session| session.uses_client(&turn_client))
+        .unwrap_or_else(|| turn_client.new_session());
     // TODO(ccunningham): Pre-turn compaction runs before context updates and the
     // new user message are recorded. Estimate pending incoming items (context
     // diffs/full reinjection + user input) and trigger compaction preemptively
@@ -1810,8 +1814,17 @@ async fn maybe_run_previous_model_inline_compact(
     if !should_compact_for_comp_hash_change && !model_changed {
         return Ok(());
     }
+    let routes = &sess.services.provider_routes;
+    // Another provider cannot read the previous provider's history checkpoints or share
+    // its request routing, so the previous model's work stays on the previous provider.
+    let previous_provider = routes
+        .provider_changes(&previous_model, &turn_context.model_info().slug)
+        .then(|| routes.resolve(&previous_model))
+        .flatten()
+        .map(|route| Arc::clone(route.provider));
     let needs_portable_summary = model_changed
-        && turn_context.provider.info().is_amazon_bedrock_runtime()
+        && (previous_provider.is_some()
+            || turn_context.provider.info().is_amazon_bedrock_runtime())
         && sess.clone_history().await.raw_items().any(|item| {
             matches!(
                 item,
@@ -1821,6 +1834,9 @@ async fn maybe_run_previous_model_inline_compact(
     let mut previous_model_turn_context = turn_context
         .with_model(previous_model.clone(), &sess.services.models_manager)
         .await;
+    if let Some(provider) = &previous_provider {
+        previous_model_turn_context.provider = Arc::clone(provider);
+    }
     // `with_model` preserves the current turn's access program. Restore the previous
     // turn's program so compaction uses the same model/cyber_access_program pair as that turn.
     // Combining the previous model with the current turn's program can produce a pair
@@ -1832,8 +1848,9 @@ async fn maybe_run_previous_model_inline_compact(
     let previous_model_turn_context = Arc::new(previous_model_turn_context);
 
     let reason = if needs_portable_summary {
-        // Older Runtime sessions may still have a Responses checkpoint. The
-        // previous model can read it and produce a summary the next model can use.
+        // Older Runtime sessions may still have a Responses checkpoint, and a provider
+        // switch leaves the previous provider's checkpoint behind. The previous model
+        // can read it and produce a summary the next model can use.
         CompactionReason::ModelSwitch
     } else if should_compact_for_comp_hash_change {
         CompactionReason::CompHashChanged
@@ -1876,11 +1893,20 @@ async fn maybe_run_previous_model_inline_compact(
     let replacement_step_context = sess
         .capture_speculative_step_context(Arc::clone(turn_context), cancellation_token)
         .await?;
+    let mut previous_client_session = previous_provider
+        .as_ref()
+        .map(|provider| sess.model_client_for(provider).new_session());
+    // Summaries written for another provider must be readable by it, so they are always local.
+    let reason = if previous_provider.is_some() {
+        CompactionReason::ModelSwitch
+    } else {
+        reason
+    };
     run_auto_compact(
         sess,
         step_context,
         replacement_step_context,
-        client_session,
+        previous_client_session.as_mut().unwrap_or(client_session),
         reason,
         CompactionPhase::PreTurn,
         /*candidate*/ None,
@@ -1942,7 +1968,14 @@ async fn run_auto_compact(
         return Ok(true);
     }
 
-    match turn_context.provider.capabilities().remote_compaction {
+    // A model-switch summary must stay readable by the next model, whose provider may not
+    // understand this provider's opaque remote checkpoint.
+    let remote_compaction = if matches!(reason, CompactionReason::ModelSwitch) {
+        RemoteCompactionSupport::Unsupported
+    } else {
+        turn_context.provider.capabilities().remote_compaction
+    };
+    match remote_compaction {
         RemoteCompactionSupport::V2 => {
             let has_candidate = candidate.is_some();
             if !has_candidate {

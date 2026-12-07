@@ -281,6 +281,7 @@ mod mcp_runtime;
 mod model_catalog_settings;
 pub(crate) mod multi_agents;
 mod plugin_selection;
+pub(crate) mod provider_routes;
 mod realtime_handoff;
 mod realtime_history;
 mod retained_context;

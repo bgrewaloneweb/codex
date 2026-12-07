@@ -86,6 +86,56 @@ base_url = "https://api.anthropic.com/v1"
     Ok(())
 }
 
+#[tokio::test]
+async fn default_model_list_offers_other_configured_direct_providers() -> Result<()> {
+    let home = TempDir::new()?;
+    // `experimental_bearer_token` supplies the credential without touching the
+    // process environment, which other tests share.
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+model_provider = "direct-xai"
+[model_providers.direct-xai]
+name = "xAI"
+base_url = "https://api.x.ai/v1"
+experimental_bearer_token = "xai-test-key"
+[model_providers.direct-anthropic]
+name = "Anthropic"
+base_url = "https://api.anthropic.com/v1"
+experimental_bearer_token = "anthropic-test-key"
+[model_providers.direct-anthropic-without-key]
+name = "Anthropic"
+base_url = "https://api.anthropic.com/v1"
+env_key = "CODEX_MODEL_LIST_TEST_UNSET_KEY"
+"#,
+    )?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized()
+        .await?;
+    let id = server
+        .send_list_models_request(ModelListParams::default())
+        .await?;
+    let response: ModelListResponse = server.read_response(id).await?;
+    assert_eq!(
+        response
+            .data
+            .iter()
+            .map(|model| (model.model.as_str(), model.is_default))
+            .collect::<Vec<_>>(),
+        [
+            ("grok-4.7", true),
+            ("claude-sonnet-5.5", false),
+            ("claude-opus-5.5", false),
+        ]
+    );
+    assert_eq!(
+        response.data[1].description,
+        "Claude Sonnet 5.5 via the Anthropic API"
+    );
+    Ok(())
+}
+
 #[test_case(None, None, true; "default on")]
 #[test_case(None, Some(false), true; "app rollback")]
 #[test_case(None, Some(true), true; "app rollout")]

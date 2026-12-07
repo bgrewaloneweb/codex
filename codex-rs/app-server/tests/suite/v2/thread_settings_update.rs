@@ -781,6 +781,100 @@ async fn start_text_turn(mcp: &mut TestAppServer, thread_id: String) -> Result<(
     Ok(())
 }
 
+/// Selecting a model served by another configured provider moves the thread to that provider.
+#[tokio::test]
+async fn model_selection_switches_between_direct_providers_without_inference() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    // `experimental_bearer_token` supplies credentials without touching the shared environment.
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        r#"
+model = "grok-4.7"
+model_provider = "direct-xai"
+[model_providers.direct-xai]
+name = "xAI"
+base_url = "https://api.x.ai/v1"
+experimental_bearer_token = "xai-test-key"
+[model_providers.direct-anthropic]
+name = "Anthropic"
+base_url = "https://api.anthropic.com/v1"
+experimental_bearer_token = "anthropic-test-key"
+"#,
+    )?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let request_id = mcp
+        .send_thread_start_request_with_auto_env(ThreadStartParams::default())
+        .await?;
+    let started: ThreadStartResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+    assert_eq!(
+        (started.model.as_str(), started.model_provider.as_str()),
+        ("grok-4.7", "direct-xai")
+    );
+
+    for (model, provider) in [
+        ("claude-sonnet-5.5", "direct-anthropic"),
+        ("claude-opus-5.5", "direct-anthropic"),
+        ("grok-4.7", "direct-xai"),
+    ] {
+        let request_id = mcp
+            .send_raw_request(
+                "thread/settings/update",
+                Some(json!({"threadId": started.thread.id, "model": model})),
+            )
+            .await?;
+        let _: ThreadSettingsUpdateResponse =
+            timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+        let updated = read_thread_settings_updated(&mut mcp).await?;
+        assert_eq!(
+            (
+                updated.thread_settings.model.as_str(),
+                updated.thread_settings.model_provider.as_str()
+            ),
+            (model, provider)
+        );
+    }
+    Ok(())
+}
+
+/// A default model saved from another provider's picker starts new threads on that provider.
+#[tokio::test]
+async fn new_thread_starts_on_the_provider_of_its_default_model() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        r#"
+model = "claude-sonnet-5.5"
+model_provider = "direct-xai"
+[model_providers.direct-xai]
+name = "xAI"
+base_url = "https://api.x.ai/v1"
+experimental_bearer_token = "xai-test-key"
+[model_providers.direct-anthropic]
+name = "Anthropic"
+base_url = "https://api.anthropic.com/v1"
+experimental_bearer_token = "anthropic-test-key"
+"#,
+    )?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let request_id = mcp
+        .send_thread_start_request_with_auto_env(ThreadStartParams::default())
+        .await?;
+    let started: ThreadStartResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+    assert_eq!(
+        (started.model.as_str(), started.model_provider.as_str()),
+        ("claude-sonnet-5.5", "direct-anthropic")
+    );
+    Ok(())
+}
+
 async fn start_thread(mcp: &mut TestAppServer) -> Result<ThreadStartResponse> {
     let request_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {

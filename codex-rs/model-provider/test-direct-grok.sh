@@ -2,18 +2,23 @@
 set -eu
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-# Read only the xAI assignment. An env file can also contain shell commands,
-# which should not run when starting a model test.
+# Read only the provider key assignments. An env file can also contain shell commands,
+# which should not run when starting a model test. Both keys are read so that `/model`
+# can switch between Grok and Claude in one session; the other key is optional.
 while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
-        XAI_API_KEY=*|"export XAI_API_KEY="*)
-            value=${line#*=}
+        XAI_API_KEY=*|"export XAI_API_KEY="*|ANTHROPIC_API_KEY=*|"export ANTHROPIC_API_KEY="*)
+            assignment=${line#export }
+            name=${assignment%%=*}
+            value=${assignment#*=}
             case "$value" in
                 \"*\") value=${value#\"}; value=${value%\"} ;;
                 \'*\') value=${value#\'}; value=${value%\'} ;;
             esac
-            XAI_API_KEY=$value
-            export XAI_API_KEY
+            case "$name" in
+                XAI_API_KEY) XAI_API_KEY=$value; export XAI_API_KEY ;;
+                ANTHROPIC_API_KEY) ANTHROPIC_API_KEY=$value; export ANTHROPIC_API_KEY ;;
+            esac
             ;;
     esac
 done < "$script_dir/.local.env"

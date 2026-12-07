@@ -182,6 +182,17 @@ impl Session {
         current: &SessionConfiguration,
         updates: &SessionSettingsUpdate,
     ) -> ConstraintResult<SessionConfiguration> {
+        let mut next = self.apply_session_settings_for_provider(current, updates)?;
+        // A model served by another configured provider moves later turns to that provider.
+        self.services.provider_routes.apply(&mut next);
+        Ok(next)
+    }
+
+    fn apply_session_settings_for_provider(
+        &self,
+        current: &SessionConfiguration,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<SessionConfiguration> {
         let current_environments = &current.environments;
         if let Some(environments) = &updates.environments {
             ensure_configs_stay_owner_provided(current_environments, &environments.environments)?;

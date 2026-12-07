@@ -845,6 +845,35 @@ impl Session {
                 .model(),
             session_configuration.provider
         );
+        let provider_routes = Arc::new(super::provider_routes::ProviderRoutes::new(
+            &config,
+            Arc::clone(&session_configuration.provider),
+            Arc::clone(&auth_manager),
+        ));
+        let models_manager = provider_routes.models_manager(models_manager);
+        let home_provider = Arc::clone(&session_configuration.provider);
+        // A configured default model may belong to another provider, for example after the
+        // user picked it in an earlier chat. Start on that provider.
+        provider_routes.apply(&mut session_configuration);
+        let (config, model_info) = if session_configuration
+            .original_config_do_not_use
+            .model_provider_id
+            == config.model_provider_id
+        {
+            (config, model_info)
+        } else {
+            let routed_config = Arc::clone(&session_configuration.original_config_do_not_use);
+            let model_info = models_manager
+                .get_model_info(
+                    session_configuration
+                        .step_settings
+                        .collaboration_mode
+                        .model(),
+                    &routed_config.to_models_manager_config(),
+                )
+                .await;
+            (routed_config, model_info)
+        };
         let base_instructions_provenance = if config.base_instructions.is_some() {
             Some(
                 config
@@ -1872,8 +1901,10 @@ impl Session {
                 );
             let reasoning_effort_override_enabled =
                 config.features.enabled(Feature::ReasoningEffortOverride) && !title_request;
+            // The session client serves the home provider. Clients for routed providers are
+            // derived from it on first use.
             let model_client = ModelClient::new(
-                Arc::clone(&session_configuration.provider),
+                home_provider,
                 if config.features.enabled(Feature::UseAgentIdentity) {
                     AgentIdentityAuthPolicy::ChatGptAuth
                 } else {
@@ -1981,6 +2012,7 @@ impl Session {
                 },
                 session_telemetry,
                 models_manager: Arc::clone(&models_manager),
+                provider_routes: Arc::clone(&provider_routes),
                 git_root_discovery,
                 tool_approvals: Mutex::new(ApprovalStore::default()),
                 granted_permissions_by_environment_id: Arc::default(),

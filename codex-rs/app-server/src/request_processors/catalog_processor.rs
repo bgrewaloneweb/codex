@@ -309,9 +309,19 @@ impl CatalogRequestProcessor {
             limit,
             cursor,
             include_hidden,
-            model_provider: _,
+            model_provider,
         } = params;
-        let presets = self
+        // The default listing also offers models of other configured native providers.
+        // A thread switches to that provider when one of them is selected.
+        let switchable = if model_provider.is_none() {
+            codex_model_provider::switchable_providers(
+                &config.model_providers,
+                &config.model_provider_id,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut presets = self
             .model_catalog
             .list_models_from_snapshot(
                 config,
@@ -320,6 +330,24 @@ impl CatalogRequestProcessor {
             )
             .await
             .map_err(|err| config_load_error(&err))?;
+        for provider in switchable {
+            let mut models = provider.catalog.models;
+            models.sort_by_key(|model| model.priority);
+            for model in models {
+                // Bundled catalogs carry these models hidden. Keep a listed duplicate, since
+                // the session's own provider serves its listed models.
+                if presets
+                    .iter()
+                    .any(|preset| preset.model == model.slug && preset.show_in_picker)
+                {
+                    continue;
+                }
+                presets.retain(|preset| preset.model != model.slug);
+                let mut preset = codex_protocol::openai_models::ModelPreset::from(model);
+                preset.is_default = false;
+                presets.push(preset);
+            }
+        }
         let models = supported_models(presets, include_hidden.unwrap_or(false));
         let total = models.len();
 
