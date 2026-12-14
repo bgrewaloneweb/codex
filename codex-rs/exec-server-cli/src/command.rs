@@ -8,6 +8,7 @@ use clap::Parser;
 use codex_arg0::Arg0DispatchPaths;
 use codex_core::config::Config;
 use codex_exec_server::ExecServerRuntimeOptions;
+use codex_exec_server::RequestDispatchMode;
 use codex_http_client::HttpClientFactory;
 use codex_http_client::OutboundProxyPolicy;
 use codex_utils_cli::CliConfigOverrides;
@@ -59,15 +60,15 @@ pub struct ExecServerCommand {
     )]
     proxy_private_ips_via_upstream: bool,
 
-    /// Maximum number of requests to process concurrently on each connection.
+    /// Concurrent requests per connection. Use 1 for sequential processing.
     #[arg(
         long = "concurrent-requests",
         value_name = "COUNT",
-        default_value = "1"
+        default_value = RequestDispatchMode::DEFAULT_CONCURRENT_REQUESTS
     )]
-    request_dispatch_mode: codex_exec_server::RequestDispatchMode,
+    request_dispatch_mode: RequestDispatchMode,
 
-    /// Transport endpoint URL. Supported values: `ws://IP:PORT` (default), `stdio`, `stdio://`.
+    /// Transport endpoint URL. Supported values: `ws://IP:PORT` (default), `stdio`, `stdio://`, `stdio-mux`.
     #[arg(long = "listen", value_name = "URL")]
     listen: Option<String>,
 
@@ -323,6 +324,16 @@ impl ExecServerCommand {
             }
             remote_config.request_dispatch_mode = self.request_dispatch_mode;
             let remote_config = remote_config.with_telemetry(telemetry);
+            let statsig = if self.command.is_none() {
+                config
+                    .start_statsig(
+                        codex_core::statsig::StatsigSurface::RemoteExecutor,
+                        codex_core::statsig::HostIdentity::Installation,
+                    )
+                    .await
+            } else {
+                None
+            };
             let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel();
             #[cfg(target_os = "macos")]
             let runtime_paths = runtime_paths.with_allowed_symlinked_codex_home(
@@ -360,6 +371,7 @@ impl ExecServerCommand {
                 exec_server_telemetry::ShutdownBehavior::Graceful(shutdown_sender),
             )
             .await;
+            codex_core::statsig::StatsigRuntime::finish(statsig).await;
             if let Some(provider) = credential_provider {
                 provider.check_pipe_failure()?;
             }
@@ -378,6 +390,22 @@ impl ExecServerCommand {
                 config_result.ok()
             };
             let (_otel, telemetry) = exec_server_telemetry::init(config.as_ref());
+            let statsig = match &config {
+                Some(config)
+                    if config
+                        .config_layer_stack
+                        .ensure_config_server_applied()
+                        .is_ok() =>
+                {
+                    config
+                        .start_statsig(
+                            codex_core::statsig::StatsigSurface::ExecServer,
+                            codex_core::statsig::HostIdentity::LocalAccount,
+                        )
+                        .await
+                }
+                Some(_) | None => None,
+            };
             #[cfg(target_os = "macos")]
             let runtime_paths = runtime_paths.with_allowed_symlinked_codex_home(
                 config.as_ref().and_then(|config| {
@@ -406,7 +434,9 @@ impl ExecServerCommand {
                 ParentLifetime::Independent,
                 exec_server_telemetry::ShutdownBehavior::Immediate,
             );
-            run.await.map_err(anyhow::Error::from_boxed)
+            let result = run.await.map_err(anyhow::Error::from_boxed);
+            codex_core::statsig::StatsigRuntime::finish(statsig).await;
+            result
         }
     }
 

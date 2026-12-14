@@ -7,6 +7,7 @@ use crate::common::ResponseEvent;
 use bytes::Bytes;
 use codex_client::StreamResponse;
 use codex_http_client::RetryAfter;
+use codex_protocol::error::AudioInputErrorKind;
 use codex_protocol::error::SpendLimitScope;
 use codex_protocol::protocol::CodexErrorInfo;
 use futures::StreamExt;
@@ -19,15 +20,49 @@ use std::time::Duration;
 
 #[test]
 fn audio_validation_codes_map_to_non_retryable_audio_input_errors_on_all_transports() {
-    for code in [
-        "audio_too_large",
-        "audio_too_short",
-        "invalid_audio",
-        "invalid_audio_data",
-        "invalid_audio_format",
-        "missing_audio_sample_rate",
+    use AudioInputErrorKind::*;
+    let combined = "The combined audio input is too large.";
+    for (code, message, expected) in [
+        ("audio_too_large", combined, CombinedTooLarge),
+        (
+            "audio_too_large",
+            "The audio input is too long.",
+            RecordingTooLong,
+        ),
+        (
+            "audio_too_large",
+            "The audio input is too large.",
+            Recording,
+        ),
+        (
+            "audio_too_large",
+            "Audio duration 1260.01 exceeds maximum duration of 1200.0.",
+            RecordingTooLong,
+        ),
+        (
+            "audio_too_large",
+            "Audio must be less than 100.0 MB in size.",
+            Recording,
+        ),
+        (
+            "audio_too_large",
+            "Audio duration unknown exceeds maximum duration of 1200.0.",
+            UnknownSizeLimit,
+        ),
+        (
+            "audio_too_large",
+            "The combined audio input is too large. Retry later.",
+            UnknownSizeLimit,
+        ),
+        ("audio_too_large", "Invalid recording.", UnknownSizeLimit),
+        ("invalid_audio", combined, Recording),
+        ("audio_too_short", "Invalid recording.", Recording),
+        ("invalid_audio", "Invalid recording.", Recording),
+        ("invalid_audio_data", "Invalid recording.", Recording),
+        ("invalid_audio_format", "Invalid recording.", Recording),
+        ("missing_audio_sample_rate", "Invalid recording.", Recording),
     ] {
-        let detail = json!({"code": code, "message": "Invalid recording."});
+        let detail = json!({"code": code, "message": message, "param": "input"});
         let http_error = map_api_error(crate::error::ApiError::Transport(
             crate::TransportError::Http {
                 status: StatusCode::BAD_REQUEST,
@@ -49,11 +84,14 @@ fn audio_validation_codes_map_to_non_retryable_audio_input_errors_on_all_transpo
         }
         for error in errors {
             assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
-            assert!(matches!(
-                error.details(),
-                codex_protocol::error::CodexErrorDetails::InvalidAudioInput { .. }
-            ));
-            assert_eq!(error.to_string(), "Invalid recording.");
+            assert!(
+                matches!(
+                    error.details(),
+                    codex_protocol::error::CodexErrorDetails::InvalidAudioInput { kind, .. } if *kind == expected
+                ),
+                "{code} / {message}: {error:?}"
+            );
+            assert_eq!(error.to_string(), message);
         }
     }
 }
@@ -335,6 +373,28 @@ fn error_forms(detail: serde_json::Value) -> [serde_json::Value; 2] {
 }
 
 #[tokio::test(start_paused = true)]
+async fn strong_session_required_ends_the_stream_with_sign_in_guidance() {
+    for (message, expected) in [
+        ("Use your workspace SSO.", "Use your workspace SSO."),
+        (
+            " ",
+            "Sign in again with a passkey or SSO, then reconnect the app and retry.",
+        ),
+    ] {
+        for event in error_forms(json!({
+            "code": "daybreak_red_strong_session_required",
+            "message": message,
+            "headers": {"retry-after": "300"}
+        })) {
+            let error = map_api_error(keep_open_error(event).await);
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(error.to_codex_protocol_error(), CodexErrorInfo::Other);
+            assert_eq!(error.retry_delay(/*retry_count*/ 1), None);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn terminal_codes_exit_keep_open_sse_in_both_event_forms() {
     use crate::ApiError;
     for code in [
@@ -362,7 +422,7 @@ async fn terminal_codes_exit_keep_open_sse_in_both_event_forms() {
                 (
                     "audio_too_large",
                     ApiError::InvalidAudioInput {
-                        per_recording: false,
+                        kind: AudioInputErrorKind::UnknownSizeLimit,
                         ..
                     },
                 )
@@ -373,7 +433,7 @@ async fn terminal_codes_exit_keep_open_sse_in_both_event_forms() {
                     | "invalid_audio_format"
                     | "missing_audio_sample_rate",
                     ApiError::InvalidAudioInput {
-                        per_recording: true,
+                        kind: AudioInputErrorKind::Recording,
                         ..
                     },
                 )

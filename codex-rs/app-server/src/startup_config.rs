@@ -4,9 +4,11 @@ mod oauth;
 #[cfg(test)]
 mod oauth_tests;
 
+use crate::LogoutOutcome;
 use crate::config_manager::ConfigManager;
 use crate::request_processors::account_processor::clear_account_configuration;
 use crate::request_processors::account_processor::logout_configured_account;
+use crate::request_processors::account_processor::logout_single_account;
 use crate::request_processors::config_errors::cloud_config_bundle_load_error;
 use crate::request_processors::config_errors::config_load_error;
 use crate::request_processors::config_processor::map_requirements_to_api;
@@ -41,7 +43,7 @@ pub struct StartupConfigArgs {
     )]
     pub startup_sign_out: bool,
 
-    /// Serve only configuration-server OAuth requests over standard input and output.
+    /// Serve startup requirements and configuration-server OAuth requests over standard input and output.
     #[arg(long, group = "startup_mode", conflicts_with_all = ["listen", "stdio", "remote_control", "managed_daemon"])]
     pub startup_oauth: bool,
 
@@ -64,24 +66,31 @@ struct StartupConfig {
 /// Runs the selected early startup operation before the regular app server initializes.
 pub async fn print_startup_config(
     arg0_paths: Arg0DispatchPaths,
-    cli_config_overrides: CliConfigOverrides,
+    cli_config_overrides: Result<CliConfigOverrides, String>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
     startup: StartupConfigArgs,
 ) -> io::Result<()> {
-    let manager = startup_manager(
-        arg0_paths,
-        cli_config_overrides,
-        loader_overrides,
-        strict_config,
-        startup.startup_client_info,
-    );
+    let manager = match cli_config_overrides {
+        Ok(overrides) => startup_manager(
+            arg0_paths,
+            overrides,
+            loader_overrides,
+            strict_config,
+            startup.startup_client_info,
+        ),
+        Err(message) => Err(startup_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            message,
+        ))),
+    };
     if startup.startup_oauth {
-        let manager = manager.map_err(|error| io::Error::other(error.message))?;
         return oauth::serve(manager, tokio::io::stdin(), tokio::io::stdout()).await;
     }
     let result = match manager {
-        Ok(manager) => read_startup_config(manager, startup.startup_sign_out).await,
+        Ok(manager) => {
+            read_startup_config(&manager, startup.startup_sign_out, /*previous*/ None).await
+        }
         Err(error) => Err(error),
     };
     let output = match &result {
@@ -97,9 +106,34 @@ pub async fn print_startup_config(
         .map_err(|_| io::Error::other("startup configuration unavailable"))
 }
 
+/// Resolve each saved ChatGPT login's policy. Other logins use the CLI's loaded config.
+pub async fn logout_cli_account(
+    config: &codex_core::config::Config,
+    overrides: CliConfigOverrides,
+) -> io::Result<LogoutOutcome> {
+    let auth = AuthManager::for_local_logout(config.auth_config()).await;
+    let active = auth.auth_cached();
+    if !matches!(active, Some(codex_login::CodexAuth::Chatgpt(_))) {
+        return logout_single_account(config, active.as_ref()).await;
+    }
+    let manager = startup_manager(
+        Arg0DispatchPaths::default(),
+        overrides,
+        LoaderOverrides::default(),
+        /*strict_config*/ false,
+        /*client_info*/ None,
+    )
+    .map_err(|error| io::Error::other(error.message))?;
+    logout_configured_account(&manager, &auth, config)
+        .await
+        .map(|(_, outcome)| outcome)
+        .map_err(|error| io::Error::other(error.message))
+}
+
 async fn read_startup_config(
-    manager: ConfigManager,
+    manager: &ConfigManager,
     sign_out: bool,
+    previous: Option<&codex_config::ConfigServerResolution>,
 ) -> Result<StartupConfig, JSONRPCErrorError> {
     if sign_out && (is_workload_identity_selected() || read_codex_access_token_from_env().is_some())
     {
@@ -109,22 +143,43 @@ async fn read_startup_config(
     }
     let cwd = std::env::current_dir().ok();
     let loaded = manager
-        .load_managed_startup_config(cwd.clone())
+        .load_managed_startup_config(cwd.clone(), previous)
         .await
         .map_err(startup_error)?;
     let config = match loaded.config {
         Ok(config) => config,
         // Recovery retains local credential settings when cloud policy is unavailable.
         Err(_) if sign_out => loaded.bootstrap.clone(),
-        Err(error)
-            if manager
-                .current_managed_config_loader()
-                .config_server()
-                .is_some_and(|server| server.oauth.is_some()) =>
-        {
-            return Err(config_server_error(error));
+        Err(error) => {
+            let loader = manager.current_managed_config_loader();
+            let server = loader
+                .config_server_resolution()
+                .map(|resolution| &resolution.resolved)
+                .or_else(|| loader.config_server());
+            let response = if server.is_some_and(|server| server.oauth.is_some()) {
+                config_server_error(error)
+            } else {
+                startup_error(error)
+            };
+            // Desktop automatically clears unusable single-login credentials on "relogin".
+            // Never recommend that recovery if it could clear a second user's grant.
+            if response
+                .data
+                .as_ref()
+                .is_some_and(|data| data["action"] == "relogin")
+                && !loaded.auth.safe_to_auto_logout().map_err(|_| {
+                    startup_error(io::Error::other(
+                        "Could not read saved credentials. Please try again.",
+                    ))
+                })?
+            {
+                let mut error =
+                    crate::error_code::invalid_request("Confirm sign-out of all saved accounts");
+                error.data = Some(serde_json::json!({"reason":"savedAccountRecovery"}));
+                return Err(error);
+            }
+            return Err(response);
         }
-        Err(error) => return Err(startup_error(error)),
     };
     let config = if sign_out {
         // Preserve local credential authority while using the effective HTTP route.
@@ -138,8 +193,8 @@ async fn read_startup_config(
         .await
         .map_err(|error| startup_error(io::Error::other(error)))?;
         set_default_client_residency_requirement(config.enforce_residency.value());
-        let config = logout_configured_account(&manager, &auth, &config).await?;
-        clear_account_configuration(&manager, &config).await?;
+        let (config, _) = logout_configured_account(manager, &auth, &config).await?;
+        clear_account_configuration(manager, &config).await?;
         manager
             .update_managed_config_loader(Arc::clone(&auth), &config)
             .await;

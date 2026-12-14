@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::responses_metadata::AGENT_NAME_KEY;
+use crate::responses_metadata::CLIENT_SESSION_VIRTUAL_HEADER;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::MAX_EXTRA_METADATA_VALUE_BYTES;
@@ -183,7 +184,9 @@ pub(crate) struct TurnMetadataState {
     subagent_kind: Option<String>,
     thread_source: Option<ThreadSource>,
     turn_trigger: OnceLock<String>,
+    client_session: OnceLock<String>,
     turn_id: String,
+    pub(crate) turn_model: String,
     // TODO(anp): Derive this cached tag from TurnEnvironment::sandbox_context
     // so metadata reflects the selected environment's backend.
     pub(crate) sandbox_tags: SandboxTags,
@@ -192,6 +195,8 @@ pub(crate) struct TurnMetadataState {
     node_repl_disabled: bool,
     git_enrichment: Mutex<TurnGitEnrichment>,
     turn_started_at_unix_ms: RwLock<Option<i64>>,
+    /// Kept separate from client metadata, which tools and child agents inherit.
+    inferred_workspace_kind: OnceLock<String>,
     responses_api_metadata: RwLock<BTreeMap<String, String>>,
     responsesapi_client_metadata: RwLock<BTreeMap<String, String>>,
     user_input_requested_during_turn: AtomicBool,
@@ -268,13 +273,16 @@ impl TurnMetadataState {
             subagent_kind: subagent_metadata_kind(session_source),
             thread_source,
             turn_trigger: OnceLock::new(),
+            client_session: OnceLock::new(),
             turn_id,
+            turn_model: model_info.slug.clone(),
             sandbox_tags,
             auto_review_enabled,
             node_repl_auto_review_required: model_info.computer_use_review_required(),
             node_repl_disabled: model_info.node_repl_disabled,
             git_enrichment: Mutex::default(),
             turn_started_at_unix_ms: RwLock::new(None),
+            inferred_workspace_kind: OnceLock::new(),
             responses_api_metadata: RwLock::new(BTreeMap::new()),
             responsesapi_client_metadata: RwLock::new(BTreeMap::new()),
             user_input_requested_during_turn: AtomicBool::new(false),
@@ -344,6 +352,16 @@ impl TurnMetadataState {
         request_kind: CodexResponsesRequestKind,
     ) -> CodexResponsesMetadata {
         let mut metadata = self.responses_metadata_template();
+        // All requests keep the initial snapshot. Only ordinary turns follow later updates.
+        if !matches!(request_kind, CodexResponsesRequestKind::Turn) {
+            metadata.workspace_updates = None;
+        }
+        if let Some(kind) = self.inferred_workspace_kind.get() {
+            metadata
+                .extra
+                .entry(WORKSPACE_KIND_KEY.to_owned())
+                .or_insert_with(|| kind.clone());
+        }
         if matches!(request_kind, CodexResponsesRequestKind::Compaction(_))
             && metadata
                 .extra
@@ -358,6 +376,7 @@ impl TurnMetadataState {
             installation_id,
             window_id,
             request_kind: Some(request_kind),
+            client_session: self.client_session.get().cloned(),
             ..metadata
         }
     }
@@ -412,6 +431,21 @@ impl TurnMetadataState {
         &self,
         update: ResponsesApiClientMetadataUpdate,
     ) {
+        // The request that starts a turn supplies its attribution.
+        // These reserved keys are filtered out of model and tool metadata below.
+        let launch_value = |key: &str| {
+            update
+                .patch
+                .as_ref()
+                .and_then(|map| map.get(key))
+                .or_else(|| update.replacement.as_ref().and_then(|map| map.get(key)))
+        };
+        // Responses parses and validates this value. Keep the original string within the cap.
+        if let Some(raw) = launch_value(CLIENT_SESSION_VIRTUAL_HEADER)
+            && raw.len() <= MAX_EXTRA_METADATA_VALUE_BYTES
+        {
+            let _ = self.client_session.set(raw.clone());
+        }
         self.update_responsesapi_client_metadata(update);
     }
 
@@ -462,7 +496,12 @@ impl TurnMetadataState {
         &self,
         responses_api_metadata: BTreeMap<String, String>,
     ) {
+        // Preserve the legacy public config value as ordinary turn metadata.
+        let mut responses_api_metadata = responses_api_metadata;
+        let configured_client_session =
+            responses_api_metadata.remove_entry(CLIENT_SESSION_VIRTUAL_HEADER);
         let mut metadata = filter_extra_metadata(responses_api_metadata);
+        metadata.extend(configured_client_session);
         // Only explicit per-turn metadata can acknowledge a reviewed block.
         metadata.remove("misalignment_override");
         *self
@@ -471,11 +510,16 @@ impl TurnMetadataState {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = metadata;
     }
 
+    pub(crate) fn set_inferred_workspace_kind(&self, kind: String) {
+        let _ = self.inferred_workspace_kind.set(kind);
+    }
+
     pub(crate) fn workspace_kind(&self) -> Option<String> {
         self.responsesapi_client_metadata
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(WORKSPACE_KIND_KEY)
+            .or_else(|| self.inferred_workspace_kind.get())
             .cloned()
     }
 
@@ -515,6 +559,11 @@ impl TurnMetadataState {
         {
             extra.remove(key);
         }
+        let mut workspace_updates = self.workspace_updates();
+        let workspaces = workspace_updates
+            .as_mut()
+            .map(|updates| updates.borrow_and_update().clone())
+            .unwrap_or_default();
         let mut metadata = CodexResponsesMetadata {
             parent_response_id,
             turn_id: Some(self.turn_id.clone()),
@@ -530,7 +579,8 @@ impl TurnMetadataState {
             auto_review_enabled: Some(self.auto_review_enabled),
             node_repl_auto_review_required: Some(self.node_repl_auto_review_required),
             node_repl_disabled: Some(self.node_repl_disabled),
-            workspaces: self.current_workspaces(),
+            workspaces,
+            workspace_updates,
             tool_namespaces_info: None,
             turn_started_at_unix_ms: self.current_turn_started_at_unix_ms(),
             extra,
@@ -545,14 +595,14 @@ impl TurnMetadataState {
         metadata
     }
 
-    fn current_workspaces(&self) -> BTreeMap<String, TurnMetadataWorkspace> {
+    fn workspace_updates(
+        &self,
+    ) -> Option<watch::Receiver<BTreeMap<String, TurnMetadataWorkspace>>> {
         self.git_enrichment
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .workspaces
-            .as_ref()
-            .map(|workspaces| workspaces.borrow().clone())
-            .unwrap_or_default()
+            .clone()
     }
 
     fn current_turn_started_at_unix_ms(&self) -> Option<i64> {
@@ -587,13 +637,7 @@ impl TurnMetadataState {
     }
 
     pub(crate) async fn wait_for_git_enrichment(&self) {
-        let workspaces = self
-            .git_enrichment
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .workspaces
-            .clone();
-        if let Some(mut workspaces) = workspaces {
+        if let Some(mut workspaces) = self.workspace_updates() {
             // Only the collector owns a sender. Completion and cancellation both close it.
             while workspaces.changed().await.is_ok() {}
         }

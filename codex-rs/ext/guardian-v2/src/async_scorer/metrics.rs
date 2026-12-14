@@ -26,6 +26,7 @@ pub(super) fn sampler_failure_reason(error: &LunaSamplerError) -> &'static str {
         LunaSamplerError::ConnectionTimeout => "connection_timeout",
         LunaSamplerError::MissingOutput => "missing_output",
         LunaSamplerError::OutputTooLarge => "output_too_large",
+        LunaSamplerError::RootEvidenceUnavailable => "root_evidence_unavailable",
         LunaSamplerError::Superseded => "superseded",
         LunaSamplerError::InputTooLarge => "input_too_large",
         LunaSamplerError::QueueFull => "queue_full",
@@ -60,6 +61,7 @@ pub(super) fn sampler_failure_reason(error: &LunaSamplerError) -> &'static str {
             | ApiError::InvalidAudioInput { .. }
             | ApiError::InvalidPrompt { .. } => "invalid_request",
             ApiError::AccessProgramNotEnabled { .. } => "access_program_not_enabled",
+            ApiError::StrongSessionRequired { .. } => "strong_session_required",
             ApiError::ContentPolicyViolation { .. } => "content_policy_violation",
             ApiError::CyberPolicy { .. }
             | ApiError::BioPolicy { .. }
@@ -84,6 +86,7 @@ pub(super) fn record_classification(
     // Shadow comparisons cover every reported classification outcome, including early exits.
     if let Some(comparison) = probe_comparison {
         comparison.record(
+            metrics,
             context_mode,
             outcome,
             classification_risk,
