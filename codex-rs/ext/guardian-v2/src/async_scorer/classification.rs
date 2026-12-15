@@ -31,8 +31,6 @@ use codex_guardian_context::ContextTarget;
 use codex_guardian_context::PlannedAction;
 use codex_guardian_context::PlannedActionKind;
 use codex_guardian_context::PreviousReviews;
-use codex_guardian_context::ReviewEvidence;
-use codex_guardian_context::render_review_evidence;
 use codex_history::RolloutItem;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::models::ContentItem;
@@ -149,7 +147,7 @@ impl Classification {
             score_authorization,
         } = self;
         let generation = reservation.generation.clone();
-        let active = Arc::clone(&reservation.active);
+        let active = reservation.active.clone();
         let pending_score = PendingScore {
             progress: Arc::clone(&score_progress),
             index: tool_call_index,
@@ -166,7 +164,7 @@ impl Classification {
                     None => None,
                 };
                 let root_snapshot = if context_mode != GuardianContextMode::Legacy {
-                    root_snapshot
+                    Ok(root_snapshot)
                 } else {
                     thread.guardian_root_snapshot().await
                 };
@@ -186,6 +184,19 @@ impl Classification {
                 "superseded",
                 /*classification_risk*/ None,
                 /*failure_reason*/ None,
+            );
+            return;
+        };
+        let Ok(root_snapshot) = root_snapshot else {
+            score_progress.fail_closed(sampled_at, tool_call_index);
+            record_classification(
+                metrics.as_deref(),
+                probe_comparison.as_ref(),
+                context_mode,
+                classification_started_at.elapsed(),
+                "failure",
+                /*classification_risk*/ None,
+                Some("root_evidence_unavailable"),
             );
             return;
         };
@@ -209,19 +220,22 @@ impl Classification {
             .map(|snapshot| snapshot.review_context_revision);
 
         let score_authorization = ScoreAuthorization {
-            local: authorization_version,
-            review_context_revision,
             root: root_authorization_version,
             root_review_context_revision,
-            model: parent_model.clone(),
             ..score_authorization
         };
         let action_section = PlannedAction {
+            arguments_truncated: false,
             tool_descriptions: None,
             kind: PlannedActionKind::Command {
                 json: planned_action.clone(),
             },
             reason: None,
+        };
+        let budgeting = if guardian_config.transcript.elastic.is_some() {
+            ContextBudgeting::Elastic
+        } else {
+            ContextBudgeting::Fixed
         };
         let review_fragments = sync_reviews
             .iter()
@@ -232,12 +246,7 @@ impl Classification {
                     && review.root_review_context_revision == root_review_context_revision
             })
             .map(|review| {
-                let rendered = render_review_evidence(ReviewEvidence {
-                    correlation: &review.correlation,
-                    decision: &review.decision,
-                    action: &review.action,
-                    rationale: review.rationale.as_deref(),
-                });
+                let rendered = review.render(budgeting);
                 truncations.extend(rendered.truncations);
                 codex_guardian_context::PreviousReview {
                     id: review.delivery_id.clone(),
@@ -249,12 +258,7 @@ impl Classification {
             })
             .collect::<Vec<_>>();
         let transcript =
-            PreviousReviews::try_from_fragments(review_fragments).and_then(|reviews| {
-                let budgeting = if guardian_config.transcript.elastic.is_some() {
-                    ContextBudgeting::Elastic
-                } else {
-                    ContextBudgeting::Fixed
-                };
+            PreviousReviews::for_budgeting(review_fragments, budgeting).and_then(|reviews| {
                 let retained = history
                     .retained_context()
                     .map(|context| budgeting.retained_message_view(context));
@@ -280,9 +284,11 @@ impl Classification {
                     trusted_skill_paths: &trusted_skill_paths,
                     node_repl_images: Some(&node_repl_images),
                 };
-                guardian_config
-                    .transcript
-                    .collect_with_retained(context_input, retained.as_deref())
+                guardian_config.transcript.collect_with_retained(
+                    context_input,
+                    retained.as_deref(),
+                    codex_core::guardian_review::exec_output_matcher(&thread),
+                )
             });
         let evidence = match transcript {
             Ok(transcript) => transcript,
@@ -344,6 +350,7 @@ impl Classification {
                 parent_compaction,
                 reasoning_effort: guardian_config.reasoning_effort.clone(),
                 parent_turn_id: turn_id.clone(),
+                usage: None,
                 root_turn_id,
                 pending_score: None,
                 turn_id: request_turn_id,
@@ -422,11 +429,16 @@ impl Classification {
                 ),
                 sampled_at: Some(sampled_at.into()),
             };
-            if !score_authorization.is_current(&thread).await
-                || !active.load(std::sync::atomic::Ordering::Acquire)
+            let current = score_authorization.is_current(&thread).await;
+            if !*active.borrow()
                 || generation.strong_count() == 0
+                || matches!(current, Ok(false))
             {
                 return Ok(ClassificationOutcome::Superseded);
+            }
+            if current.is_err() {
+                failure_reason = "root_evidence_unavailable";
+                return Err(LunaSamplerError::RootEvidenceUnavailable.to_string());
             }
             let accepted =
                 score_progress.publish(score.clone(), score_authorization, tool_call_index);

@@ -970,6 +970,8 @@ impl ConverseEventConverter {
                     token_usage: Some(usage),
                     usage_metadata: None,
                     reasoning_removals: None,
+                    // Converse does not report OpenAI engine timing.
+                    engine_timing: None,
                     end_turn: match reason {
                         ConverseStopReason::EndTurn => Some(true),
                         ConverseStopReason::ToolUse => Some(false),

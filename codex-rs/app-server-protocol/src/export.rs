@@ -52,6 +52,8 @@ const EXPERIMENTAL_CLIENT_METHOD_DEPENDENCY_TYPES: &[&str] = &[
     "EnvironmentShellInfo",
     "EnvironmentStatusKind",
     "GuardianAssessmentOutcome",
+    "GuardianRootEvidenceMessage",
+    "GuardianRootEvidence",
     "RemoteControlClient",
     "RemoteControlClientsListOrder",
     "ThreadBackgroundTerminal",
@@ -134,7 +136,12 @@ pub fn generate_ts_with_options(
 
     crate::StartupGatewayOAuthChangedNotification::export_all_to(out_dir)?;
     ClientRequest::export_all_to(out_dir)?;
-    export_client_responses(out_dir)?;
+    export_client_responses(out_dir, options.experimental_api)?;
+    if options.experimental_api {
+        // Both item methods export ThreadListEntry. Keep the narrower type for
+        // clients that omit deferImages and can rely on inline images.
+        <crate::ThreadItemEntry>::export_all_to(out_dir)?;
+    }
     ClientNotification::export_all_to(out_dir)?;
     crate::UserVerificationRpcError::export_all_to(out_dir)?;
     crate::ModelProviderError::export_all_to(out_dir)?;
@@ -247,7 +254,7 @@ pub fn generate_json_with_experimental(out_dir: &Path, experimental_api: bool) -
         "v2::ModelProviderError",
     )?);
     schemas.extend(export_client_param_schemas(out_dir)?);
-    schemas.extend(export_client_response_schemas(out_dir)?);
+    schemas.extend(export_client_response_schemas(out_dir, experimental_api)?);
     schemas.extend(export_server_param_schemas(out_dir)?);
     schemas.extend(export_server_response_schemas(out_dir)?);
     schemas.extend(export_client_notification_schemas(out_dir)?);
@@ -1377,6 +1384,14 @@ where
         } else if file_stem == "ServerNotification" {
             strip_v1_server_notification_variants_from_json_schema(&mut schema_value);
             add_server_notification_emitted_at_to_json_schema(&mut schema_value)?;
+        } else if file_stem == "DynamicToolCallResponse" {
+            // The untagged variants validate values. Require exactly one result key
+            // by presence so even a malformed second key cannot slip through.
+            schema_value["oneOf"] = serde_json::json!([
+                {"required": ["contentItems"]},
+                {"required": ["structuredContent"]},
+                {"required": ["errorMessage"]},
+            ]);
         }
         if let Some(Value::Object(error_schema)) =
             schema_value.pointer_mut("/definitions/CodexErrorInfo")
@@ -2233,6 +2248,12 @@ mod tests {
                 .ok_or_else(|| anyhow::anyhow!("missing MCP login completion fixture"))?,
         )?;
         assert!(mcp_login_completion_ts.contains("loginId?: string | null"));
+        let mcp_status_update_ts = std::str::from_utf8(
+            fixture_tree
+                .get(Path::new("v2/McpServerStatusUpdatedNotification.ts"))
+                .ok_or_else(|| anyhow::anyhow!("missing MCP status update fixture"))?,
+        )?;
+        assert!(mcp_status_update_ts.contains("durationMs?: number | null"));
         let typescript_index = std::str::from_utf8(
             fixture_tree
                 .get(Path::new("index.ts"))
@@ -2420,16 +2441,25 @@ mod tests {
                 let legacy_optional_nullable_field = (path
                     == Path::new("v2/FsGetMetadataResponse.ts")
                     && field_prefix.trim() == "sizeBytes?")
+                    // Sites updates distinguish omitted (inherit) from null (clear).
+                    || (path == Path::new("v2/SiteReceipt.ts")
+                        && matches!(field_prefix, "schedule_suggestion?" | "has_mcp?"))
+                    || (path == Path::new("v2/SitePublication.ts") && field_prefix == "has_mcp?")
                     || (path == Path::new("v2/GetAccountTokenUsageResponse.ts")
                         && field_prefix.trim() == "threadUsage?")
                     || (path == Path::new("v2/ThreadUsage.ts")
                         && field_prefix.trim() == "nativeUsageUsdMicros?")
                     || (path == Path::new("v2/ThreadItem.ts")
                         && matches!(field_prefix.trim(), "startedAtMs?" | "completedAtMs?"))
+                    || ((path == Path::new("v2/ThreadResumeResponse.ts")
+                        || path == Path::new("v2/ThreadTurnsListResponse.ts"))
+                        && field_prefix.trim() == "itemsRevision?")
                     || (path == Path::new("v2/McpServerOauthLoginCompletedNotification.ts")
                         && field_prefix.trim() == "loginId?")
+                    || (path == Path::new("v2/McpServerStatusUpdatedNotification.ts")
+                        && field_prefix.trim() == "durationMs?")
                     || (path == Path::new("v2/McpServerStatus.ts")
-                        && field_prefix.trim() == "environmentId?")
+                        && matches!(field_prefix.trim(), "environmentId?" | "httpUrl?"))
                     || (path == Path::new("v2/ProcessExitedNotification.ts")
                         && field_prefix.trim() == "outputDrainTimedOut?")
                     || (path == Path::new("v2/MisalignmentErrorDetails.ts")

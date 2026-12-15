@@ -7,6 +7,7 @@
 //! same `AppServerEvent` surface for both in-process and remote transports, so
 //! callers such as the TUI can switch between them without changing their
 //! higher-level session logic.
+//! Dropping the client or cancelling shutdown aborts its owned transport worker.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -59,6 +60,7 @@ use tokio_tungstenite::tungstenite::handshake::client::Request;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::warn;
 use url::Url;
 
@@ -164,15 +166,17 @@ struct RemoteServerMetadata {
 }
 
 pub struct RemoteAppServerClient {
+    prefer_search_mcp: bool,
     command_tx: mpsc::Sender<RemoteClientCommand>,
     event_rx: mpsc::UnboundedReceiver<AppServerEvent>,
     pending_events: VecDeque<AppServerEvent>,
     metadata: RemoteServerMetadata,
-    worker_handle: tokio::task::JoinHandle<()>,
+    worker_handle: AbortOnDropHandle<()>,
 }
 
 #[derive(Clone)]
 pub struct RemoteAppServerRequestHandle {
+    prefer_search_mcp: bool,
     command_tx: mpsc::Sender<RemoteClientCommand>,
     /// Operating system reported by the app-server that serves these requests.
     pub platform_os: Option<String>,
@@ -529,14 +533,20 @@ impl RemoteAppServerClient {
         Ok(Self {
             command_tx,
             event_rx,
+            prefer_search_mcp: false,
             pending_events: pending_events.into(),
             metadata,
-            worker_handle,
+            worker_handle: AbortOnDropHandle::new(worker_handle),
         })
+    }
+
+    pub fn prefer_search_mcp(&mut self) {
+        self.prefer_search_mcp = true;
     }
 
     pub fn request_handle(&self) -> RemoteAppServerRequestHandle {
         RemoteAppServerRequestHandle {
+            prefer_search_mcp: self.prefer_search_mcp,
             command_tx: self.command_tx.clone(),
             platform_os: self.metadata.platform_os.clone(),
         }
@@ -610,6 +620,7 @@ impl RemoteAppServerClient {
             event_rx,
             pending_events: _pending_events,
             metadata: _,
+            prefer_search_mcp: _,
             worker_handle,
         } = self;
         let mut worker_handle = worker_handle;
@@ -637,6 +648,16 @@ impl RemoteAppServerClient {
 }
 
 impl RemoteAppServerRequestHandle {
+    /// Whether this connection has stopped accepting requests.
+    pub fn is_closed(&self) -> bool {
+        self.command_tx.is_closed()
+    }
+
+    /// Wait until this connection stops accepting requests without consuming client events.
+    pub async fn closed(&self) {
+        self.command_tx.closed().await;
+    }
+
     pub async fn resolve_server_request(
         &self,
         request_id: RequestId,
@@ -689,6 +710,10 @@ impl RemoteAppServerRequestHandle {
                 "remote app-server reject channel is closed",
             )
         })?
+    }
+
+    pub fn prefers_search_mcp(&self) -> bool {
+        self.prefer_search_mcp
     }
 
     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
@@ -1078,33 +1103,59 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_aborts_worker_when_command_queue_is_full() {
-        let (command_tx, command_rx) = mpsc::channel(1);
-        let (_event_tx, event_rx) = mpsc::unbounded_channel::<AppServerEvent>();
-        let (response_tx, _response_rx) = oneshot::channel();
-        assert!(
-            command_tx
-                .try_send(RemoteClientCommand::Shutdown { response_tx })
-                .is_ok()
-        );
-        let worker_handle = tokio::spawn(async move {
-            // Retain the full queue while simulating a stalled socket write.
-            std::future::pending::<()>().await;
-            drop(command_rx);
-        });
-        let worker_abort_handle = worker_handle.abort_handle();
-        let client = RemoteAppServerClient {
-            command_tx,
-            event_rx,
-            pending_events: VecDeque::new(),
-            metadata: RemoteServerMetadata::default(),
-            worker_handle,
-        };
+        enum Cleanup {
+            Shutdown,
+            CancelShutdown,
+            DropClient,
+        }
+        for cleanup in [
+            Cleanup::Shutdown,
+            Cleanup::CancelShutdown,
+            Cleanup::DropClient,
+        ] {
+            let (command_tx, command_rx) = mpsc::channel(1);
+            let commands = command_tx.clone();
+            let (_event_tx, event_rx) = mpsc::unbounded_channel::<AppServerEvent>();
+            let (response_tx, _response_rx) = oneshot::channel();
+            assert!(
+                command_tx
+                    .try_send(RemoteClientCommand::Shutdown { response_tx })
+                    .is_ok()
+            );
+            let worker_handle = tokio::spawn(async move {
+                // Retain the full queue while simulating a stalled socket write.
+                std::future::pending::<()>().await;
+                drop(command_rx);
+            });
+            let worker_abort_handle = worker_handle.abort_handle();
+            let client = RemoteAppServerClient {
+                prefer_search_mcp: false,
+                command_tx,
+                event_rx,
+                pending_events: VecDeque::new(),
+                metadata: RemoteServerMetadata::default(),
+                worker_handle: AbortOnDropHandle::new(worker_handle),
+            };
 
-        timeout(SHUTDOWN_TIMEOUT * 3, client.shutdown())
-            .await
-            .expect("shutdown must not wait indefinitely for command queue space")
-            .expect("shutdown should abort a stalled worker");
-        assert!(worker_abort_handle.is_finished());
+            match cleanup {
+                Cleanup::Shutdown => {
+                    timeout(SHUTDOWN_TIMEOUT * 3, client.shutdown())
+                        .await
+                        .expect("shutdown must not wait indefinitely for command queue space")
+                        .expect("shutdown should abort a stalled worker");
+                }
+                Cleanup::CancelShutdown => {
+                    let mut shutdown = Box::pin(client.shutdown());
+                    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+                    drop(shutdown);
+                }
+                Cleanup::DropClient => drop(client),
+            }
+            timeout(SHUTDOWN_TIMEOUT * 3, commands.closed())
+                .await
+                .expect("cleanup must release the stalled worker's command receiver");
+            assert!(worker_abort_handle.is_finished());
+        }
     }
 
     #[tokio::test]
@@ -1128,11 +1179,12 @@ mod tests {
             let _ = delivered_tx.send(result);
         });
         let client = RemoteAppServerClient {
+            prefer_search_mcp: false,
             command_tx,
             event_rx,
             pending_events: VecDeque::new(),
             metadata: RemoteServerMetadata::default(),
-            worker_handle,
+            worker_handle: AbortOnDropHandle::new(worker_handle),
         };
 
         client

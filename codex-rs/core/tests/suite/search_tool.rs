@@ -953,12 +953,12 @@ impl ToolContributor for DeferredCustomTool {
         &self,
         _session_store: &ExtensionData,
         _thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         vec![Arc::new(Self)]
     }
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for DeferredCustomTool {
+impl ToolExecutor for DeferredCustomTool {
     fn tool_name(&self) -> ToolName {
         ToolName::plain("custom_echo")
     }
@@ -980,10 +980,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for DeferredCustomTool {
         ToolExposure::Deferred
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             let ToolPayload::Custom { input } = call.payload else {
                 return Err(FunctionCallError::Fatal(
@@ -1138,6 +1135,7 @@ async fn tool_search_returns_deferred_dynamic_tool_and_routes_follow_up_call() -
                 name: tool_name.to_string(),
                 description: tool_description.to_string(),
                 input_schema: input_schema.clone(),
+                output_schema: None,
                 defer_loading: true,
             },
         )],
@@ -1150,6 +1148,7 @@ async fn tool_search_returns_deferred_dynamic_tool_and_routes_follow_up_call() -
             "properties": {},
             "additionalProperties": false,
         }),
+        output_schema: None,
         defer_loading: false,
     });
 
@@ -1339,6 +1338,7 @@ async fn tool_search_indexes_only_enabled_non_app_mcp_tools() -> Result<()> {
                     required: false,
                     startup_readiness: Default::default(),
                     disabled_reason: None,
+                    upstream_url: None,
                     startup_timeout_sec: Some(Duration::from_secs(10)),
                     tool_timeout_sec: None,
                     default_tools_approval_mode: None,
@@ -1474,6 +1474,7 @@ async fn tool_search_surfaced_mcp_tool_errors_are_returned_to_model() -> Result<
                     required: false,
                     startup_readiness: Default::default(),
                     disabled_reason: None,
+                    upstream_url: None,
                     startup_timeout_sec: Some(Duration::from_secs(10)),
                     tool_timeout_sec: None,
                     default_tools_approval_mode: None,
@@ -1625,6 +1626,7 @@ async fn tool_search_uses_non_app_mcp_server_instructions_as_namespace_descripti
                     required: false,
                     startup_readiness: Default::default(),
                     disabled_reason: None,
+                    upstream_url: None,
                     startup_timeout_sec: Some(Duration::from_secs(10)),
                     tool_timeout_sec: None,
                     default_tools_approval_mode: None,
@@ -1807,6 +1809,7 @@ async fn tool_search_matches_dynamic_tools_by_name_description_namespace_and_sch
                     "required": ["chrono_spec"],
                     "additionalProperties": false,
                 }),
+                output_schema: None,
                 defer_loading: true,
             },
         )],

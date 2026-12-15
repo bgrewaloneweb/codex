@@ -3,6 +3,8 @@ mod bwrap;
 mod denial;
 pub mod linux;
 mod linux_pid_namespace;
+#[cfg(unix)]
+mod linux_policy;
 mod manager;
 pub mod policy_transforms;
 mod sandbox_integrity;
@@ -14,6 +16,8 @@ mod violation;
 mod windows;
 mod windows_mxc;
 
+#[cfg(target_os = "linux")]
+pub use bwrap::ExecutableCandidate;
 #[cfg(target_os = "linux")]
 pub use bwrap::find_executable_in_search_paths;
 #[cfg(target_os = "linux")]
