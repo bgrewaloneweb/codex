@@ -8455,6 +8455,13 @@
             "responses"
           ],
           "type": "string"
+        },
+        {
+          "description": "The Amazon Bedrock Converse API.",
+          "enum": [
+            "converse"
+          ],
+          "type": "string"
         }
       ]
     },
