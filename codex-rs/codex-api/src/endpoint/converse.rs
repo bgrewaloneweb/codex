@@ -911,7 +911,10 @@ fn convert_text_delta(payload: &Value) -> Result<ResponseEvent, String> {
 /// Convert a decoded Converse event into the corresponding Codex event.
 fn convert_event(event_type: &str, payload: &Value) -> Result<ResponseEvent, String> {
     match event_type {
-        "messageStart" => Ok(ResponseEvent::Created { response_id: None }),
+        "messageStart" => Ok(ResponseEvent::Created {
+            response_id: None,
+            cyber_access_program: None,
+        }),
         "contentBlockDelta" => convert_text_delta(payload),
         _ => Err(format!("unsupported Converse event type: {event_type}")),
     }
@@ -979,6 +982,8 @@ impl ConverseEventConverter {
                 let usage = parse_converse_usage(payload)?;
                 self.completed = true;
                 Ok(Some(ResponseEvent::Completed {
+                    interrupted: false,
+                    cyber_access_program: None,
                     // Converse doesn't return a Responses API response ID. An empty
                     // ID prevents reuse as a previous_response_id in Codex.
                     response_id: String::new(),
@@ -1583,7 +1588,10 @@ mod tests {
         let event = convert_event("messageStart", &json!({ "role": "assistant" })).unwrap();
         assert!(matches!(
             event,
-            ResponseEvent::Created { response_id: None }
+            ResponseEvent::Created {
+                response_id: None,
+                cyber_access_program: None,
+            }
         ));
     }
 
@@ -1610,7 +1618,10 @@ mod tests {
             converter
                 .convert("messageStart", &json!({"role": "assistant"}))
                 .unwrap(),
-            Some(ResponseEvent::Created { response_id: None })
+            Some(ResponseEvent::Created {
+                response_id: None,
+                cyber_access_program: None,
+            })
         ));
         assert!(
             converter
@@ -1631,6 +1642,8 @@ mod tests {
             .unwrap();
         match event {
             Some(ResponseEvent::Completed {
+                interrupted: false,
+                cyber_access_program: None,
                 response_id,
                 token_usage: Some(usage),
                 end_turn,

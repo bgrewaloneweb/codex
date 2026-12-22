@@ -1,6 +1,6 @@
 mod continuation_cyber_access_program;
 
-pub use continuation_cyber_access_program::ContinuationCyberAccessProgram;
+use continuation_cyber_access_program::ContinuationCyberAccessProgram;
 pub(crate) use continuation_cyber_access_program::PredictionSource;
 pub(crate) use continuation_cyber_access_program::record_prediction_source;
 
@@ -369,8 +369,8 @@ pub(crate) struct NewTurnContextOptions {
     pub(crate) final_output_json_schema: Option<Value>,
     pub(crate) prompt_cache_ttl: Option<crate::PromptCacheTtl>,
     pub(crate) cyber_access_program: Option<CyberAccessProgram>,
-    pub(crate) helper_admission: Option<crate::agent::helper_daybreak::turn::HelperTurnAdmission>,
-    pub(crate) goal_daybreak: Option<crate::GoalDaybreakSnapshot>,
+    pub(crate) daybreak_admission:
+        Option<crate::agent::helper_daybreak::turn::DaybreakTurnAdmission>,
 }
 
 /// Unrecorded input shared with cleanup, even after the active task is detached.
@@ -466,6 +466,12 @@ enum TurnContextBuildMode {
 }
 
 impl TurnContext {
+    /// Model views share a turn store. Recovery gets a fresh store even if it
+    /// reuses the public turn ID.
+    pub(crate) fn same_execution(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.extension_data, &other.extension_data)
+    }
+
     pub(crate) fn park_initial_input(&self, input: Vec<TurnInput>) {
         let previous = self.extension_data.insert(PendingInitialInput(input));
         debug_assert!(previous.is_none());
@@ -1195,11 +1201,19 @@ impl Session {
         skills_snapshot: HostSkillsSnapshot,
     ) -> TurnContext {
         let model_info = &step_settings.model_info;
-        let session_telemetry_for_context = step_settings.telemetry(session_telemetry);
+        let session_telemetry_for_context = step_settings
+            .telemetry(session_telemetry)
+            .with_app_server_client(
+                session_configuration.app_server_client_name.clone(),
+                session_configuration.app_server_client_version.clone(),
+            );
         let session_source = session_configuration.session_source.clone();
         let available_models = models_manager.try_list_models().unwrap_or_default();
 
         let mut per_turn_config = per_turn_config;
+        if let Some(budget) = super::token_budget::model_defaults(&per_turn_config, model_info) {
+            super::token_budget::apply_model_defaults(&mut per_turn_config, budget);
+        }
         let use_model_token_budget_defaults = self.isolation != SessionIsolation::Explicit
             && per_turn_config.features.enabled(Feature::TokenBudget)
             && !has_explicit_settings(&per_turn_config);
@@ -1219,10 +1233,14 @@ impl Session {
             use_model_token_budget_defaults,
             model_info,
         );
-        if per_turn_config
+        let persistent = per_turn_config
             .features
-            .persistent_execution_enabled(step_settings.reasoning_effort())
-        {
+            .persistent_execution_enabled(step_settings.reasoning_effort());
+        let cost_defaults = per_turn_config.current_time_reminder.is_none()
+            && per_turn_config.rollout_budget.is_none()
+            && !session_configuration.root_capabilities_restricted
+            && super::time_reminder::persistent_cost_budget(&step_settings).is_some();
+        if persistent || cost_defaults {
             super::time_reminder::apply_persistent_defaults(&mut per_turn_config);
         }
         per_turn_config.service_tier = step_settings.service_tier.clone();
@@ -1269,6 +1287,9 @@ impl Session {
             session_configuration.turn_extension_init.clone(),
         ));
         extension_data.insert(skills_snapshot);
+        if cost_defaults {
+            extension_data.insert(super::time_reminder::DefaultCostCadence);
+        }
         TurnContext {
             sub_id,
             history_sequence_at_start: 0,
@@ -1551,9 +1572,17 @@ impl Session {
                 snapshot: Arc::new(snapshot),
             })
         };
+        // Consecutive turns with unchanged metadata share a selection. A live switch
+        // creates a new selection even when returning to a previously used model.
+        let model_info = self
+            .services
+            .thread_extension_data
+            .get::<CatalogModel>()
+            .filter(|selected| **selected == model_info)
+            .unwrap_or_else(|| Arc::new(model_info));
         let step_settings = Arc::new(ResolvedStepSettings::new(
             Arc::clone(&session_configuration.step_settings),
-            Arc::new(model_info),
+            model_info,
             &self.features,
         ));
         let mut turn_context: TurnContext = self.make_turn_context(
@@ -1611,14 +1640,11 @@ impl Session {
         turn_context.prompt_cache_ttl = options.prompt_cache_ttl;
         turn_context.cyber_access_program =
             cyber_access_program::for_provider(&turn_context.config, options.cyber_access_program);
-        if let Some(program) = ContinuationCyberAccessProgram::capture(self, &turn_context) {
+        if let Some(program) = ContinuationCyberAccessProgram::capture(&turn_context) {
             turn_context.extension_data.insert(program);
         }
-        if let Some(admission) = options.helper_admission {
+        if let Some(admission) = options.daybreak_admission {
             admission.capture_intent(self, &mut turn_context).await;
-        }
-        if let Some(snapshot) = options.goal_daybreak {
-            snapshot.apply(self, &mut turn_context);
         }
         // Tool observers retain this turn's selection even after a later turn starts.
         if let Some(program) = turn_context.cyber_access_program {

@@ -14,6 +14,7 @@ use codex_http_client::HttpClientFactory;
 use codex_login::AuthManager;
 use codex_model_provider::SharedModelProvider;
 use codex_models_manager::CatalogModel;
+use codex_models_manager::EtagHint;
 use codex_models_manager::ModelsManagerConfig;
 use codex_models_manager::manager::ModelsManager;
 use codex_models_manager::manager::ModelsManagerFuture;
@@ -246,6 +247,14 @@ impl ModelsManager for RoutedModelsManager {
         self.home.refreshed_model_catalog()
     }
 
+    fn confirms_access_programs(&self, model: &ModelInfo) -> bool {
+        self.home.confirms_access_programs(model)
+    }
+
+    fn fresh_provider_models(&self) -> Option<Vec<ModelInfo>> {
+        self.home.fresh_provider_models()
+    }
+
     fn refresh_originator_catalogs(
         &self,
         http_client_factory: HttpClientFactory,
@@ -344,10 +353,10 @@ impl ModelsManager for RoutedModelsManager {
 
     fn refresh_if_new_etag(
         &self,
-        etag: String,
+        hint: EtagHint,
         http_client_factory: HttpClientFactory,
     ) -> ModelsManagerFuture<'_, ()> {
-        self.home.refresh_if_new_etag(etag, http_client_factory)
+        self.home.refresh_if_new_etag(hint, http_client_factory)
     }
 }
 

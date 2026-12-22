@@ -164,7 +164,6 @@ impl Renderable for AgentsOverviewView {
         }
         let mut state = self.state();
         state.row_hits.clear();
-        state.rendered_threads.clear();
         let header_active = self.hint_focus.is_active() && !help;
         let filter_keys = if header_active && !state.editing_metadata() {
             self.center_filter_hint()
@@ -290,14 +289,8 @@ impl Renderable for AgentsOverviewView {
                     .then(|| "Creating worktree…".to_owned())
             })
             .or_else(|| {
-                state.removal.map(|action| match action {
-                    AgentsOverviewAction::Archive => {
-                        "Archiving task…  You can still browse.".to_owned()
-                    }
-                    AgentsOverviewAction::Delete => {
-                        "Deleting task…  You can still browse.".to_owned()
-                    }
-                })
+                (state.removal == Some(AgentsOverviewAction::Delete))
+                    .then(|| "Deleting task…  You can still browse.".to_owned())
             })
             .or_else(|| {
                 let failed = state.refresh_failed || history.is_some_and(|s| s.failed);

@@ -43,7 +43,6 @@ use serde_json::json;
 use crate::WaitForEnvironmentToolConfig;
 use crate::config::CurrentTimeReminderConfig;
 use crate::environment_selection::EnvironmentAttachment;
-use crate::environment_selection::TurnEnvironmentState;
 use crate::responses_metadata::TurnToolFunctionInfo;
 use crate::responses_metadata::TurnToolNamespacesInfo;
 use crate::responses_metadata::TurnToolSource;
@@ -387,9 +386,7 @@ fn duplicate_default_environment(turn: &mut TurnContext) {
         .expect("default environment")
         .clone();
     second_environment.selection.environment_id = "secondary".to_string();
-    turn.initial_environments
-        .environments
-        .push(TurnEnvironmentState::Ready(second_environment));
+    turn.initial_environments.push_ready(second_environment);
 }
 
 fn mcp_tool(server: &str, namespace: &str, name: &str) -> ToolInfo {
@@ -739,10 +736,10 @@ async fn reviewer_tool_policy_respect_managed_shell_restrictions() {
 async fn reviewer_tool_policy_preserve_code_mode() {
     let (mut session, mut turn) = make_session_and_context().await;
     session.tool_policy = Arc::new(codex_guardian_reviewer::reviewer_tool_policy());
-    set_features(
-        &mut turn,
-        &[Feature::CodeMode, Feature::DeferEnvironmentContext],
-    );
+    set_feature(&mut turn, Feature::CodeMode, /*enabled*/ true);
+    update_turn_settings_for_test(&mut turn, |settings| {
+        Arc::make_mut(&mut settings.model_info).defer_environment_context = true;
+    });
     let turn = Arc::new(turn);
     let step_context = StepContext::for_test(Arc::clone(&turn));
 
@@ -781,11 +778,9 @@ async fn reviewer_tool_policy_preserve_code_mode() {
 #[tokio::test]
 async fn environment_info_precedes_other_core_tools() {
     let plan = probe(|turn| {
-        set_feature(
-            turn,
-            Feature::DeferEnvironmentContext,
-            /*enabled*/ true,
-        )
+        update_turn_settings_for_test(turn, |settings| {
+            Arc::make_mut(&mut settings.model_info).defer_environment_context = true;
+        });
     })
     .await;
     assert_eq!(
@@ -822,15 +817,10 @@ async fn reviewer_tool_policy_require_managed_secondary_environments() {
         let (mut session, mut turn) = make_session_and_context().await;
         session.tool_policy = Arc::new(codex_guardian_reviewer::reviewer_tool_policy());
         set_feature(&mut turn, Feature::ViewImage, /*enabled*/ true);
-        set_feature(&mut turn, Feature::DeferEnvironmentContext, defer);
-        let TurnEnvironmentState::Ready(primary) = turn
-            .initial_environments
-            .environments
-            .first_mut()
-            .expect("default environment")
-        else {
-            panic!("default environment should be ready");
-        };
+        update_turn_settings_for_test(&mut turn, |settings| {
+            Arc::make_mut(&mut settings.model_info).defer_environment_context = defer;
+        });
+        let primary = turn.initial_environments.ready_mut(/*index*/ 0);
         primary.config_mut().permission_profile =
             codex_protocol::models::PermissionProfileSnapshot::legacy(
                 codex_protocol::models::PermissionProfile::workspace_write(),
@@ -838,14 +828,7 @@ async fn reviewer_tool_policy_require_managed_secondary_environments() {
         duplicate_default_environment(&mut turn);
         let secondary_workspace_root =
             codex_utils_path_uri::PathUri::from_abs_path(&turn.config.cwd.join("secondary"));
-        let TurnEnvironmentState::Ready(secondary) = turn
-            .initial_environments
-            .environments
-            .get_mut(1)
-            .expect("secondary environment")
-        else {
-            panic!("secondary environment should be ready");
-        };
+        let secondary = turn.initial_environments.ready_mut(/*index*/ 1);
         secondary.config_mut().workspace_roots = vec![secondary_workspace_root];
         secondary.config_mut().permission_profile =
             codex_protocol::models::PermissionProfileSnapshot::legacy(secondary_profile);
@@ -1216,14 +1199,7 @@ async fn exec_command_guidance_follows_executor_platform_and_fallbacks() {
                 Arc::make_mut(&mut settings.model_info).shell_type =
                     ConfigShellToolType::UnifiedExec;
             });
-            let TurnEnvironmentState::Ready(environment) = turn
-                .initial_environments
-                .environments
-                .first_mut()
-                .expect("default environment")
-            else {
-                panic!("default environment should be ready");
-            };
+            let environment = turn.initial_environments.ready_mut(/*index*/ 0);
             environment.executor_platform_os = platform_os.map(str::to_string);
             if multiple_environments {
                 duplicate_default_environment(turn);
@@ -1256,14 +1232,7 @@ async fn disabling_shell_tools_disables_command_tools_for_all_environments() {
             Arc::make_mut(&mut settings.model_info).shell_type = ConfigShellToolType::UnifiedExec;
         });
 
-        let TurnEnvironmentState::Ready(environment) = turn
-            .initial_environments
-            .environments
-            .first_mut()
-            .expect("default environment")
-        else {
-            panic!("default environment should be ready");
-        };
+        let environment = turn.initial_environments.ready_mut(/*index*/ 0);
         environment.selection.environment_id = "remote".to_string();
         environment.attachment = attachment;
     })
@@ -1322,9 +1291,7 @@ async fn multiple_environments_expose_environment_selectors(per_environment: boo
             if environment_count == 2 {
                 duplicate_default_environment(turn);
             } else {
-                turn.initial_environments
-                    .environments
-                    .truncate(environment_count);
+                turn.initial_environments.truncate(environment_count);
             }
             set_feature(turn, Feature::ShellTool, /*enabled*/ true);
             set_feature(turn, Feature::RequestPermissionsTool, /*enabled*/ true);
@@ -1390,7 +1357,7 @@ async fn environment_tools_follow_the_step_context() {
     });
 
     let environments = turn.initial_environments.clone();
-    turn.initial_environments.environments.clear();
+    turn.initial_environments = Default::default();
     let turn = Arc::new(turn);
     let mcp = Arc::new(codex_mcp::McpBinding::empty(mcp_config_for_test(
         &turn.config,
@@ -1509,6 +1476,33 @@ async fn clock_tools_in_code_mode(defer_current_time: bool) {
         );
         assert!(!exec.description.contains("clock__sleep"));
     }
+}
+
+#[tokio::test]
+async fn catalog_miss_discovers_deferred_client_tools_without_mcp() {
+    let (_, mut turn) = make_session_and_context().await;
+    use_chatgpt_auth(&mut turn);
+    let model = turn
+        .provider
+        .models_manager_without_cache(/*config_model_catalog*/ None)
+        .get_model_info("future-model", &Default::default())
+        .await;
+    let mut registry = crate::tools::registry::ToolRegistry::default();
+    super::append_dynamic_tool_runtimes(
+        &[dynamic_tool(
+            Some("client"),
+            "lookup",
+            /*defer_loading*/ true,
+        )],
+        &mut registry,
+    );
+    let router = ToolRouter::from_registry(&turn, &model, registry, vec![], &Default::default());
+    let lookup = ToolName::namespaced("client", "lookup");
+    assert!(router.exposes_tool(&lookup));
+    let plan = ToolPlanProbe::from_router(router);
+    assert_eq!(plan.exposure(&lookup.to_string()), ToolExposure::Deferred);
+    plan.assert_registered_contains(&["tool_search"]);
+    plan.assert_visible_lacks(&["client"]);
 }
 
 #[tokio::test]

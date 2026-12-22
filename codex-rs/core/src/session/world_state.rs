@@ -9,12 +9,12 @@ use crate::agent::host::AgentRuntimeServices;
 use crate::agent::host::AgentSessionReader;
 use crate::connectors;
 use crate::context::TokenBudgetContext;
-use crate::context::world_state::AdditionalContextState;
 use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::AppsInstructionsState;
 use crate::context::world_state::CollaborationModeState;
 use crate::context::world_state::CompactPermissionsState;
 use crate::context::world_state::ContextWindowGuidanceState;
+use crate::context::world_state::DeferredWorldStateKeys;
 use crate::context::world_state::EnvironmentContextMode;
 use crate::context::world_state::EnvironmentsInstructionsState;
 use crate::context::world_state::EnvironmentsState;
@@ -55,23 +55,19 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolName;
-use codex_tools::ToolSpec;
 
 impl Session {
     pub(super) async fn record_submission_context(
         &self,
         turn_context: &TurnContext,
         model_info: &ModelInfo,
-        section: Option<AdditionalContextState>,
+        input: Option<WorldState>,
     ) {
-        let input = turn_context.extension_data.remove::<WorldState>();
-        if input.is_none() && section.is_none() {
+        let step = turn_context.extension_data.remove::<WorldState>();
+        if step.is_none() && input.is_none() {
             return;
         }
-        let mut input = input.map(WorldState::for_input).unwrap_or_default();
-        if let Some(section) = section {
-            input.add_section(section);
-        }
+        let input = input.unwrap_or_default().with_input_step(step);
         self.record_input_world_state(turn_context, model_info, input)
             .await;
     }
@@ -87,7 +83,7 @@ impl Session {
             .lock()
             .await
             .history
-            .render_input_world_state(&input);
+            .render_input_world_state(&input, self.thread_id(), turn_context);
         input.resolve_host_roster(&mut updates).await;
         let items = crate::context_manager::updates::merge_world_state_updates(updates)
             .into_iter()
@@ -272,23 +268,33 @@ impl Session {
         let preserve_parent_tool_declarations =
             !new_window && self.preserve_parent_tool_declarations();
         if incremental_tools && !preserve_parent_tool_declarations {
-            let specs = step_context.tool_router.model_visible_specs();
-            let definitions = codex_tools::create_tools_json_for_responses_lite(
-                specs
-                    .iter()
-                    .filter(|tool| !matches!(tool, ToolSpec::WebSearch { .. })),
-            )?;
-            let mut top_level = TopLevelToolsState::new(
+            let mut top_level = TopLevelToolsState::for_router(
                 model_messages.incremental_tools(),
-                definitions,
-                Some(Arc::clone(&extension_metrics)),
-            )?
-            .with_tool_router(
                 Arc::clone(&step_context.tool_router),
                 turn_context.code_mode_available,
-            );
-            if let Some(entries) = step_context.tool_router.exec_definitions() {
-                top_level = top_level.with_incremental_exec_tools(Some(entries));
+                &turn_context.extension_data,
+                Arc::clone(&extension_metrics),
+            )?;
+            if turn_context
+                .config
+                .features
+                .enabled(Feature::DirectToolNamespaceUpdates)
+                && model_info
+                    .model_messages
+                    .as_ref()
+                    .and_then(|messages| messages.tools.as_ref())
+                    .and_then(|tools| tools.incremental_tools.as_ref())
+                    .is_none_or(|messages| messages.removed_namespaces_header.is_none())
+            {
+                let state = self.state.lock().await;
+                // A pending compaction may discard the declaration but keep the update.
+                let baseline = if new_window || state.async_compaction.is_pending() {
+                    None
+                } else {
+                    state.history.world_state_baseline()
+                };
+                top_level
+                    .prepare_direct_tool_namespace_updates(baseline, state.history.raw_items());
             }
             world_state.add_section(top_level);
         }
@@ -461,11 +467,7 @@ impl Session {
         }
         if turn_context.config.include_environment_context {
             world_state.host_roster_reader = self.host_roster_reader(turn_context).cloned();
-            let mode = if turn_context
-                .config
-                .features
-                .enabled(Feature::DeferEnvironmentContext)
-            {
+            let mode = if step_context.settings.model_info.defer_environment_context {
                 EnvironmentContextMode::Roster
             } else {
                 EnvironmentContextMode::Inline
@@ -609,10 +611,7 @@ impl Session {
             super::multi_agents::effective_multi_agent_mode(step_context),
         )
         .with_namespace(v2_namespace.clone());
-        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(
-            step_context,
-            self.services.local_agent_runtime.subagent_limit_override(),
-        ) {
+        if let Some(usage_hint_text) = super::multi_agents::usage_hint_text(self, step_context) {
             let usage_hint =
                 MultiAgentUsageHintState::new(usage_hint_text).with_namespace(v2_namespace.clone());
             multi_agent_mode = multi_agent_mode.with_usage_hint(&usage_hint);
@@ -694,6 +693,8 @@ impl Session {
                 world_state.add_section(PersistentTurnBudgetState::default());
             }
         }
+        world_state.add_section(DeferredWorldStateKeys::Unchanged);
+        world_state.defer_unlisted(turn_context, model_info).await;
         Ok(world_state)
     }
 }

@@ -1,4 +1,4 @@
-//! Maintain read-only Cloud subscriptions for the rows visible in Command Center.
+//! Maintain read-only Cloud subscriptions for tasks revealed in Command Center.
 
 use super::app_server_event_targets::ServerNotificationThreadTarget::Thread;
 use super::app_server_event_targets::server_notification_thread_target;
@@ -9,18 +9,24 @@ use crate::app_server_session::AttachmentMetadata;
 use crate::app_server_session::PreparedNavigation;
 use crate::backend_id::BackendId;
 use crate::backend_id::ThreadKey;
+use crate::reactive::OrderedStarts;
+use crate::reactive::Task;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_client::CloudRecoverySignInChanged;
 use codex_app_server_client::CloudRequestHandle;
+use codex_app_server_protocol::AccountUpdateReason;
 use codex_app_server_protocol::ThreadStatus::Idle;
-use futures::future::BoxFuture;
 use std::task::Poll;
 use tokio::sync::OnceCell;
 
 mod selection;
 
-// Limit speculative handshakes. Explicit opens never wait for a slot.
-const CONCURRENT_PRELOADS: usize = 4;
+// Include the pending editor through retries. Leave HTTP/2 capacity for history.
+const MAX_SUBSCRIBED_THREADS: usize = 128;
+
+// Each preload can fetch turns and items in parallel alongside its live stream.
+// Leave room for foreground requests. Explicit opens bypass this limit.
+const CONCURRENT_PRELOADS: usize = 32;
 
 #[derive(Default)]
 pub(super) struct CloudRows {
@@ -32,24 +38,34 @@ pub(super) struct CloudRows {
     sign_in_required: bool,
     manual: HashSet<ThreadKey>,
     wanted: Vec<ThreadKey>,
+    // Selection and cancellation can both leave a stream parked until the worker releases it.
+    reserved: HashSet<ThreadKey>,
+    capacity_check: Option<ThreadKey>,
     handle: Option<CloudRequestHandle>,
     rows: HashMap<ThreadKey, Row>,
     bootstrap: Arc<OnceCell<AppServerBootstrap>>,
+    opens: OrderedStarts,
 }
 
 #[derive(Default)]
 struct Row {
-    work: Option<BoxFuture<'static, Result<Progress>>>,
+    work: Option<Task<Result<Progress>>>,
     cache: Option<Box<Cached>>,
     preview: Option<Box<super::cloud_open::CloudOpen>>,
     listed_name: Option<String>, // Last inventory title, independent of live renames.
     rename: Option<Option<String>>, // Some(None) removes the title.
-    selecting: bool,
+    selection: Option<selection::Admission>,
     retry: Duration,
     retry_at: Option<Instant>,
 }
 
 impl Row {
+    fn cancel_selection(&mut self) {
+        if self.selection.take().is_some() {
+            self.work = None;
+        }
+    }
+
     fn retry(&mut self) {
         let retry = (self.retry * 2).clamp(Duration::from_secs(1), Duration::from_secs(30));
         *self = Self::default();
@@ -66,6 +82,7 @@ pub(super) struct Cached {
 
 pub(super) enum Progress {
     Prepared(Box<Cached>, CloudRequestHandle),
+    Loaded(Vec<String>),
     Committed,
     Selected,
 }
@@ -102,7 +119,9 @@ impl CloudRows {
 
     pub(super) fn needs_preview(&self, key: ThreadKey) -> bool {
         let row = self.rows.get(&key);
-        row.is_some_and(|row| !row.selecting && row.cache.is_none() && row.preview.is_none())
+        row.is_some_and(|row| {
+            row.selection.is_none() && row.cache.is_none() && row.preview.is_none()
+        })
     }
 
     pub(super) fn preview(&mut self, key: ThreadKey) -> Option<&mut super::cloud_open::CloudOpen> {
@@ -125,14 +144,14 @@ impl CloudRows {
         *self = Self::default();
     }
 
-    /// Keep the futures across select! calls. Dropping a row cancels its scoped
+    /// Keep tasks across select! calls. Dropping a row cancels its scoped
     /// request and makes late results ineligible, even after A -> B -> A.
     pub(super) async fn next(&mut self) -> (ThreadKey, Result<Progress>) {
         std::future::poll_fn(|cx| {
             for key in &self.wanted {
                 if let Some(row) = self.rows.get_mut(key)
                     && let Some(work) = &mut row.work
-                    && let Poll::Ready(result) = work.as_mut().poll(cx)
+                    && let Poll::Ready(result) = work.poll_result(cx)
                 {
                     row.work = None;
                     return Poll::Ready((*key, result));
@@ -145,7 +164,16 @@ impl CloudRows {
 }
 
 impl App {
-    fn cancel_archived_cloud_send(&mut self, key: ThreadKey) {
+    /// A competing navigation can replace the attachment, and the saved login
+    /// can change while a modal owns input. Revoke only write access, even if
+    /// the worker already buffered success. Keep read-only preloads and history.
+    pub(super) fn cancel_cloud_selection(&mut self) {
+        for row in self.agents_overview.cloud_rows.rows.values_mut() {
+            row.cancel_selection();
+        }
+    }
+
+    pub(super) fn cancel_archived_cloud_send(&mut self, key: ThreadKey) {
         if let Some(view) = self.thread_views.get_mut(key)
             && view.chat_widget.has_cloud_task_submission()
         {
@@ -153,20 +181,42 @@ impl App {
         }
     }
 
+    fn check_cloud_access(&mut self, owner: BackendId) -> Result<(), &'static str> {
+        self.agents_overview
+            .cloud_rows
+            .check_access(owner)
+            .inspect_err(|_| self.cloud_account_access_lost(owner))
+    }
+
     pub(super) fn observe_cloud_row(&mut self, owner: BackendId, event: &AppServerEvent) {
+        // Invalidate the account even when no Command Center rows are being tracked.
+        let reset = match event {
+            AppServerEvent::Disconnected { .. } | AppServerEvent::Lagged { .. } => true,
+            AppServerEvent::ServerNotification(n)
+            | AppServerEvent::CloudInventoryChanged(Some(n)) => {
+                // Routing discovery finishes for the current owner. It doesn't revoke reads.
+                matches!(n.as_ref(), ServerNotification::AccountUpdated(update)
+                    if update.reason != Some(AccountUpdateReason::WorkspaceRoutingReady))
+            }
+            _ => false,
+        };
+        if reset {
+            self.cloud_account_access_lost(owner);
+        }
         let rows = &mut self.agents_overview.cloud_rows;
         if rows.owner != Some(owner) || rows.sign_in_required {
             return;
         }
+        if reset {
+            return rows.reset();
+        }
         let notification = match event {
-            AppServerEvent::Disconnected { .. } | AppServerEvent::Lagged { .. } => {
-                return rows.reset();
-            }
             AppServerEvent::ThreadStreamDisconnected(error) => {
                 let Ok(id) = ThreadId::from_string(&error.thread_id) else {
                     return;
                 };
                 let key = owner.thread(id);
+                rows.capacity_check = None;
                 if let Some(row) = rows.rows.get_mut(&key) {
                     let focused = self.thread_views.current_key() == Some(key);
                     let chat = &self.thread_views.current().chat_widget;
@@ -183,17 +233,18 @@ impl App {
             | AppServerEvent::CloudInventoryChanged(Some(n)) => n,
             _ => return,
         };
-        if matches!(notification.as_ref(), ServerNotification::AccountUpdated(_)) {
-            return rows.reset();
-        }
         let Thread(id) = server_notification_thread_target(notification) else {
             return;
         };
         let key = owner.thread(id);
         if matches!(notification.as_ref(), ServerNotification::ThreadArchived(_)) {
+            rows.capacity_check = None;
             self.cancel_archived_cloud_send(key);
         }
         let rows = &mut self.agents_overview.cloud_rows;
+        if matches!(notification.as_ref(), ServerNotification::ThreadClosed(_)) {
+            rows.capacity_check = None;
+        }
         let Some(row) = rows.rows.get_mut(&key) else {
             return;
         };
@@ -238,7 +289,7 @@ impl App {
         let view = self.thread_views.get(key);
         self.backend_registry.owner(id) == Some(key.backend_id)
             && self.check_thread_owner(key).is_ok()
-            && !overview.pending_archives.contains_key(&id)
+            && !overview.is_archiving(&id)
             && !overview.archived_threads.contains(&id)
             && view.is_none_or(|v| !v.chat_widget.is_archived_view())
             && !overview.removed_threads.contains(&id)
@@ -247,6 +298,8 @@ impl App {
     }
 
     pub(super) fn update_cloud_rows(&mut self, tui: &tui::Tui, backends: &BackendSessions) {
+        // Account skills also work on logins without automatic thread subscriptions.
+        self.discard_revoked_cloud_skills(self.selected_backend_id());
         let owner = self.backend_registry.connected_cloud_owner();
         let slot = owner.and_then(|id| backends.listening_slot(id));
         let server = slot.map(|slot| backends.session_at(slot));
@@ -270,15 +323,26 @@ impl App {
         let current = self.thread_views.current_key();
         let editing = current
             .filter(|k| k.backend_id == owner && self.chat_widget.cloud_connection_pending());
-        let mut wanted = self.agents_overview.view().rendered_threads.clone();
-        if let Some(key) = editing {
+        let mut wanted = Vec::new();
+        if self.overview_selected_index().is_some() {
+            let state = self.agents_overview.view();
+            if state.connection_notice.is_none() {
+                let manual = &self.agents_overview.cloud_rows.manual;
+                let tasks = state.revealed_threads.iter().copied().filter(|k| {
+                    k.backend_id == owner && !manual.contains(k) && self.eligible_cloud_row(*k)
+                });
+                wanted.extend(tasks.take(MAX_SUBSCRIBED_THREADS));
+            }
+        }
+        if let Some(key) = editing.filter(|k| self.eligible_cloud_row(*k)) {
             wanted.retain(|k| *k != key);
             wanted.insert(0, key);
+            wanted.truncate(MAX_SUBSCRIBED_THREADS);
         }
-        wanted.retain(|k| k.backend_id == owner && self.eligible_cloud_row(*k));
         let rows = &mut self.agents_overview.cloud_rows;
         if wanted != rows.wanted || (!wanted.is_empty() && !handle.model_catalog_is_current()) {
-            let denied = rows.check_access(owner).is_err();
+            let denied = self.check_cloud_access(owner).is_err();
+            let rows = &mut self.agents_overview.cloud_rows;
             if editing.is_some_and(|k| denied || (rows.contains(k) && !wanted.contains(&k))) {
                 let editor = &mut self.thread_views.current_mut().chat_widget;
                 editor.fail_cloud_connection();
@@ -299,9 +363,23 @@ impl App {
                 }
             }
             rows.wanted.clone_from(&wanted);
+            rows.capacity_check = None;
             tui.frame_requester().schedule_frame();
         }
-        let mut loading = rows.rows.values().filter(|row| row.work.is_some()).count();
+        // Don't reselect the parent between the fork shortcut and its queued handoff.
+        // A saved login can also change in the external editor. Revoke even buffered success.
+        let selecting = editing.filter(|_| {
+            !self.chat_widget.fork_in_progress
+                && self.chat_widget.external_editor_state() == ExternalEditorState::Closed
+        });
+        let rows = &mut self.agents_overview.cloud_rows;
+        let mut loading = 0;
+        for (key, row) in &mut rows.rows {
+            if Some(*key) != selecting {
+                row.cancel_selection();
+            }
+            loading += usize::from(row.work.is_some());
+        }
         let now = Instant::now();
         for key in wanted {
             let id = key.thread_id;
@@ -334,9 +412,6 @@ impl App {
             }
             if !focused {
                 row.preview = None;
-                if std::mem::take(&mut row.selecting) {
-                    row.work = None;
-                }
             }
             if row.work.is_some() || (loading >= CONCURRENT_PRELOADS && !focused) {
                 continue;
@@ -346,30 +421,47 @@ impl App {
                 continue;
             }
             if resident || row.cache.is_some() {
-                if focused {
+                if Some(key) == selecting {
                     let handle = handle.clone();
-                    row.selecting = true;
-                    row.work = Some(Box::pin(async move {
-                        let current = handle.select_visible_thread(id.to_string()).await?;
+                    let (admission, reply) = selection::start(handle, id);
+                    row.selection = Some(admission);
+                    row.work = Some(rows.opens.spawn(async move {
+                        let current = reply.await?;
                         color_eyre::eyre::ensure!(current, "Cloud attachment changed");
                         Ok(Progress::Selected)
                     }));
                 }
                 continue;
             }
+            row.selection = None;
+            let full = rows.reserved.len() >= MAX_SUBSCRIBED_THREADS;
+            if full && !focused && !rows.reserved.contains(&key) {
+                if rows.capacity_check.is_none() {
+                    rows.capacity_check = Some(key);
+                    let mut worker = server.request_view();
+                    row.work = Some(rows.opens.spawn(async move {
+                        let loaded = worker.thread_loaded_list(Default::default()).await?;
+                        Ok(Progress::Loaded(loaded.data))
+                    }));
+                    loading += 1;
+                }
+                continue;
+            }
+            rows.reserved.insert(key);
             let bootstrap = Arc::clone(&rows.bootstrap);
             let Some(settings) = self.cloud_settings(backends, owner) else {
                 continue;
             };
             let mut host = server.request_view();
             let setup = (!backends.settings.is_empty()).then(|| server.request_view());
-            let row = self.agents_overview.cloud_rows.rows.entry(key).or_default();
-            row.work = Some(Box::pin(async move {
+            let load = self.agents_overview.cloud_rows.opens.spawn(async move {
                 let local = settings.local_settings;
                 let model = crate::app_server_session::ResumeModelSettings::RestoreFromThread;
                 let scope = crate::app_server_session::HistoryHydrationScope::VisibleCloud;
                 let config = settings.config.clone();
-                let prepare = host.prepare_thread_for_navigation(&local, config, id, model, scope);
+                let prepare = host.prepare_thread_for_navigation(
+                    &local, config, id, model, scope, /*fork_parent*/ None,
+                );
                 let prepared = if let Some(mut setup) = setup {
                     let account = bootstrap.get_or_try_init(|| setup.bootstrap(&settings.config));
                     tokio::try_join!(prepare, account)?.0
@@ -390,7 +482,9 @@ impl App {
                     blocks_direct_input: started.blocks_direct_input,
                 };
                 Ok(Progress::Prepared(Box::new(cache), prepared.scoped))
-            }));
+            });
+            let row = self.agents_overview.cloud_rows.rows.entry(key).or_default();
+            row.work = Some(load);
             loading += 1;
             if focused {
                 let chat = &mut self.thread_views.current_mut().chat_widget;
@@ -443,8 +537,8 @@ impl App {
                 rows.rows.remove(&key);
             }
         }
-        if let Err(reason) = rows.check_access(owner) {
-            if rows.sign_in_required(owner) {
+        if let Err(reason) = self.check_cloud_access(owner) {
+            if self.agents_overview.cloud_rows.sign_in_required(owner) {
                 self.cancel_agents_overview_refresh(owner);
             }
             if self.chat_widget.cloud_connection_pending() && self.selected_backend_id() == owner {
@@ -454,20 +548,26 @@ impl App {
             }
             return;
         }
+        let rows = &mut self.agents_overview.cloud_rows;
         if editing && rows.manual.contains(&key) {
             return self.prompt_cloud_retry(key);
         }
         let Some(row) = rows.rows.get_mut(&key) else {
             return;
         };
-        let selecting = std::mem::take(&mut row.selecting);
+        let selecting = row.selection.take().is_some();
         match result {
+            Ok(Progress::Loaded(_)) if rows.capacity_check != Some(key) => {}
+            Ok(Progress::Loaded(ids)) => {
+                rows.reserved
+                    .retain(|k| rows.wanted.contains(k) || ids.contains(&k.thread_id.to_string()));
+            }
             Ok(Progress::Prepared(cache, scoped)) => {
                 // Live replies can arrive before the commit acknowledgment.
                 let overview = &mut self.threads.overview;
                 overview.dispatched_requests.entry(id).or_default();
                 row.cache = Some(cache);
-                row.work = Some(Box::pin(async move {
+                row.work = Some(Task::spawn(async move {
                     scoped.commit_prepared_resume().await?;
                     Ok(Progress::Committed)
                 }));
@@ -482,6 +582,8 @@ impl App {
                     }
                     self.install_cloud_row(tui, server, key, *cache).await;
                 }
+                // While connecting, replay cannot submit ListSkills. Warm a cold account once.
+                self.preload_cloud_account_skills(server);
                 let handoff = self.chat_widget.pause_input_for_resume_handoff();
                 self.chat_widget.finish_cloud_connection(id);
                 self.drain_outgoing_thread_events(/*reattached*/ None).await;
@@ -498,9 +600,10 @@ impl App {
                 self.repaint_agents_overview();
             }
             Err(err) => {
+                rows.capacity_check = None;
                 if selecting && let Some(channel) = self.threads.thread_event_channels.get_mut(&id)
                 {
-                    channel.history_may_be_incomplete = true;
+                    channel.mark_history_gap();
                 }
                 tracing::warn!(%err, id = %id, "failed to prepare visible Cloud thread");
                 row.retry();

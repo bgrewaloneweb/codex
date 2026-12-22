@@ -687,6 +687,8 @@ mod tests {
             .await
             .unwrap();
         tx.send(Ok(ResponseEvent::Completed {
+            interrupted: false,
+            cyber_access_program: None,
             response_id: String::new(),
             token_usage: None,
             usage_metadata: None,

@@ -223,6 +223,43 @@ fn startup_bottom_pane() -> (BottomPane, UnboundedReceiver<AppEvent>) {
 }
 
 #[tokio::test]
+async fn late_startup_palette_refreshes_only_automatic_theme() {
+    use crate::markdown_render::render_markdown_text;
+    use crate::terminal_palette::with_test_default_colors;
+
+    let mut app = make_test_app().await;
+    app.local_settings.tui.theme = None;
+    with_test_default_colors(/*colors*/ None, || {
+        app.restore_runtime_theme_from_config();
+        app.chat_widget.setup_status_line(
+            vec![crate::bottom_pane::StatusLineItem::ModelName],
+            /*use_theme_colors*/ true,
+        );
+    });
+    let colors = crate::terminal_probe::DefaultColors {
+        fg: (56, 58, 66),
+        bg: (250, 250, 250),
+    };
+    with_test_default_colors(colors, || {
+        let mocha = render_markdown_text("Use `codex`");
+        app.apply_startup_palette();
+        let status = app
+            .chat_widget
+            .status_line_content()
+            .unwrap()
+            .as_native()
+            .unwrap();
+        let model_color = status.line.spans[0].style.fg;
+        insta::assert_debug_snapshot!((render_markdown_text("Use `codex`"), model_color));
+
+        app.local_settings.tui.theme = Some("catppuccin-mocha".to_string());
+        app.restore_runtime_theme_from_config();
+        app.apply_startup_palette();
+        assert_eq!(render_markdown_text("Use `codex`"), mocha);
+    });
+}
+
+#[tokio::test]
 async fn terminal_color_probe_waits_for_startup_sandbox_choice() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     app.startup_protected_input_boundary = true;
@@ -1213,6 +1250,7 @@ async fn startup_draft_handoff_protects_delayed_question_until_resolved() -> Res
 async fn fresh_startup_thread_drains_buffered_approval_before_draft_handoff() -> Result<()> {
     let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     app.pending_startup_thread_start = true;
+    assert!(!app.ready_for_migration_hint());
     let thread_id = ThreadId::new();
     let approval_request =
         exec_approval_request(thread_id, "turn-1", "call-1", /*approval_id*/ None);
@@ -1262,6 +1300,7 @@ async fn fresh_startup_thread_drains_buffered_approval_before_draft_handoff() ->
     }
 
     assert!(!waiting_for_initial_session_configured);
+    assert!(app.ready_for_migration_hint());
     assert!(app.chat_widget.has_active_view());
     app.chat_widget
         .restore_startup_draft_when_ready(&mut pending_startup_draft);
