@@ -106,6 +106,24 @@ const KEYRING_SERVICE: &str = "Codex MCP Credentials";
 const MCP_OAUTH_SECRET_PREFIX: &str = "MCP_OAUTH";
 const REFRESH_SKEW_MILLIS: u64 = 30_000;
 
+// Embedders may share MCP credentials without sharing conversation state.
+// The directory must already exist so a bad setting fails closed.
+fn oauth_home() -> std::io::Result<PathBuf> {
+    match std::env::var_os("AGRIPPA_MCP_OAUTH_HOME").filter(|value| !value.is_empty()) {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "AGRIPPA_MCP_OAUTH_HOME must be an existing absolute directory",
+                ));
+            }
+            path.canonicalize()
+        }
+        None => Ok(find_codex_home()?.to_path_buf()),
+    }
+}
+
 /// Reject local MCP login before discovery, callback setup, or credential access.
 pub fn ensure_oauth_storage_enabled(mode: OAuthCredentialsStoreMode) -> Result<()> {
     EnabledStoreMode::require(mode)?;
@@ -483,7 +501,7 @@ fn load_oauth_tokens_from_secrets_keyring<K: KeyringStore + Clone + 'static>(
     url: &str,
     guard: impl std::borrow::Borrow<OAuthStoreLock>,
 ) -> std::result::Result<Option<StoredOAuthTokens>, OAuthKeyringLoadError> {
-    let codex_home = find_codex_home().map_err(anyhow::Error::from)?;
+    let codex_home = oauth_home().map_err(anyhow::Error::from)?;
     let backend = LocalSecretsBackend::new_with_namespace(
         codex_home.to_path_buf(),
         Arc::new(keyring_store.clone()),
@@ -631,7 +649,7 @@ fn save_oauth_tokens_to_secrets_keyring_with_lock_held<K: KeyringStore + Clone +
     tokens: &StoredOAuthTokens,
     serialized: &str,
 ) -> Result<()> {
-    let codex_home = find_codex_home()?;
+    let codex_home = oauth_home()?;
     let manager = SecretsManager::new_with_keyring_store_and_namespace(
         codex_home.to_path_buf(),
         SecretsBackendKind::Local,
@@ -724,6 +742,14 @@ pub(crate) fn delete_oauth_tokens_with_lock_held(
     keyring_backend_kind: AuthKeyringBackendKind,
 ) -> Result<bool> {
     invalidate_enterprise_credential_version(server_name, url, lock)?;
+    // An embedded workspace using its own file store must not delete an
+    // unrelated credential from the user's global Codex keyring.
+    if std::env::var_os("AGRIPPA_MCP_OAUTH_HOME").is_some_and(|value| !value.is_empty())
+        && matches!(store_mode, EnabledStoreMode::File)
+    {
+        let key = compute_store_key(server_name, url)?;
+        return delete_oauth_tokens_from_file(server_name, url, &key);
+    }
     let keyring_store = DefaultKeyringStore;
     delete_oauth_tokens_from_keyring_and_file(
         &keyring_store,
@@ -803,7 +829,7 @@ fn delete_oauth_tokens_from_secrets_keyring<K: KeyringStore + Clone + 'static>(
 ) -> Result<bool> {
     let _store_lock =
         OAuthStoreLock::acquire_for_write(OAuthStore::Secrets, OAuthStoreWriteOperation::Delete)?;
-    let codex_home = find_codex_home()?;
+    let codex_home = oauth_home()?;
     let manager = SecretsManager::new_with_keyring_store_and_namespace(
         codex_home.to_path_buf(),
         SecretsBackendKind::Local,
@@ -1276,7 +1302,7 @@ fn compute_store_key(server_name: &str, server_url: &str) -> Result<String> {
     let payload = if enterprise_owned {
         // The OS keyring is shared across homes. Keep enterprise sessions
         // isolated by Codex profile as well as authenticated user and workspace.
-        let codex_home = find_codex_home()?;
+        let codex_home = oauth_home()?;
         fs::create_dir_all(&codex_home)?;
         payload.insert(
             "codex_home".to_string(),
@@ -1308,7 +1334,7 @@ fn compute_secret_name(server_name: &str, server_url: &str) -> Result<SecretName
 }
 
 fn fallback_file_path() -> Result<PathBuf> {
-    Ok(find_codex_home()?.join(FALLBACK_FILENAME).to_path_buf())
+    Ok(oauth_home()?.join(FALLBACK_FILENAME))
 }
 
 fn read_fallback_file_unlocked() -> Result<Option<FallbackFile>> {

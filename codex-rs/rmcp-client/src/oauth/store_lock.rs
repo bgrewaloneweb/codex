@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
+use super::oauth_home;
 use codex_otel::auth_storage::AuthStorageOriginator;
-use codex_utils_home_dir::find_codex_home;
 
 const OAUTH_LOCK_DIR: &str = "mcp-oauth-locks";
 const STORE_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -120,8 +120,8 @@ impl OAuthStoreLock {
         // the default home (`~/.codex`), and if an embedder has no local home/filesystem authority
         // those stores already cannot operate. A future provider-backed credential store should
         // provide its own matching lock authority instead of using this local path.
-        let codex_home = find_codex_home()
-            .map_err(|source| OAuthStoreLockFailure::CodexHome { store, source })?;
+        let codex_home =
+            oauth_home().map_err(|source| OAuthStoreLockFailure::CodexHome { store, source })?;
         Self::acquire_in_with_mode(&codex_home, store, acquire_timeout, mode)
     }
 
