@@ -164,6 +164,7 @@ async fn models_client_hits_models_endpoint() {
             input_modalities: default_input_modalities(),
             supports_search_tool: false,
             deferred_message_user_tools: true,
+            defer_environment_context: true,
             supports_experimental_context: false,
             use_responses_lite: false,
             supports_reasoning_effort_updates: true,
@@ -178,7 +179,9 @@ async fn models_client_hits_models_endpoint() {
             multi_agent_tools_in_code_mode: None,
             code_mode_all_tools_schema: None,
             compress_skill_paths: None,
+            model_etag: None,
             pathless_host_skills: Some(true),
+            injected_additional_context_keys: None,
         }],
     };
 
@@ -214,6 +217,7 @@ async fn models_client_hits_models_endpoint() {
     assert_eq!(models[0].slug, "gpt-test");
     assert!(models[0].node_repl_auto_review_required);
     assert!(models[0].node_repl_disabled);
+    assert!(models[0].defer_environment_context);
     assert_eq!(models[0].pathless_host_skills, Some(true));
     assert_eq!(models[0].defer_skill_tools, Some(true));
     assert_eq!(models[0].short_skill_tool_descriptions, Some(false));

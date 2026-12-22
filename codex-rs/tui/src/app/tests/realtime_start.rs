@@ -30,6 +30,7 @@ async fn cloud_voice_start_waits_off_ui_and_can_be_canceled() -> Result<()> {
         thread_id,
         attempt_id: 1,
         result: Ok(crate::realtime_call::CreatedCall {
+            live_call: None,
             call_id: "rtc_fixture".into(),
             voice_session_id: uuid::Uuid::new_v4(),
             answer_sdp: String::from("v=0\r\n").into(),
@@ -394,8 +395,9 @@ async fn lifecycle_actions_stop_parked_voice_before_removing_owner() -> Result<(
                     app.threads
                         .overview
                         .pending_archives
-                        .remove(&root)
+                        .remove(&server.backend_id().thread(root))
                         .expect("archive started")
+                        .outcome
                         .await?
                         .expect("archive succeeded");
                 }
@@ -405,6 +407,8 @@ async fn lifecycle_actions_stop_parked_voice_before_removing_owner() -> Result<(
             }
         } else {
             Box::pin(app.run_agents_overview_action(&mut tui, &mut server, owner, action)).await?;
+            assert_eq!(app.voice_owner_thread_id(), None);
+            app.drain_archives(&mut tui, &mut server).await?;
         }
         assert_eq!(app.voice_owner_thread_id(), None);
         assert_eq!(

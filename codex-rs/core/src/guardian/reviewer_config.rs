@@ -32,6 +32,8 @@ use crate::config::NetworkProxySpec;
 use crate::context::ContextualUserFragment;
 use crate::context::GuardianConversationHistory;
 
+const REVIEWER_WEBSOCKET_CONNECT_TIMEOUT_MS: u64 = 5_000;
+
 struct GuardianModelCatalogRefresh(Shared<BoxFuture<'static, ()>>);
 
 enum GuardianCatalogLookup {
@@ -57,6 +59,13 @@ pub fn build_guardian_review_session_config(
     guardian_config.model_reasoning_effort = reasoning_effort;
     guardian_config.model_reasoning_summary = Some(reasoning_summary);
     guardian_config.personality = personality;
+    // Blocking reviews can wait through both connection attempts before HTTP fallback.
+    if guardian_config.model_provider.supports_websockets {
+        guardian_config
+            .model_provider
+            .websocket_connect_timeout_ms
+            .get_or_insert(REVIEWER_WEBSOCKET_CONNECT_TIMEOUT_MS);
+    }
     // Managed rules need a template with policy slots unless the host supplies its own.
     let policy_template = match guardian_config.guardian_policy_template.as_deref() {
         Some(template) => template,
@@ -91,14 +100,24 @@ pub fn build_guardian_review_session_config(
             .map(Cow::Owned)
         }
         ReviewRetrieval::ConversationHistory => None,
-        ReviewRetrieval::Extension(prompt) => Some(Cow::Borrowed(prompt.as_ref())),
+        ReviewRetrieval::Extension(prompt) | ReviewRetrieval::PersistentShadow(prompt) => {
+            Some(Cow::Borrowed(prompt.as_ref()))
+        }
+    };
+    let output_contract = match &retrieval {
+        ReviewRetrieval::PersistentShadow(_) => {
+            codex_guardian_reviewer::tool_assessment_prompt(deny_threshold_basis_points)
+        }
+        ReviewRetrieval::ConversationHistory | ReviewRetrieval::Extension(_) => {
+            codex_guardian_reviewer::guardian_output_contract_prompt(deny_threshold_basis_points)
+        }
     };
     let instructions = reviewer_instructions(
         guardian_config.guardian_transcript_mode,
         guardian_config.resolve_guardian_policy(model_messages),
         guardian_config.guardian_extra_policy.as_deref(),
         policy_template,
-        deny_threshold_basis_points,
+        &output_contract,
         retrieval_guidance.as_deref(),
     );
     guardian_config.base_instructions = Some(instructions);

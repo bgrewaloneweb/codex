@@ -14,7 +14,7 @@ enum Session {
 }
 
 #[tokio::test]
-async fn only_visible_host_names_read_their_own_instructions() -> TestResult {
+async fn enabled_host_skills_are_readable_by_name_even_when_hidden() -> TestResult {
     use Session::*;
 
     let directory = tempfile::tempdir()?;
@@ -63,6 +63,7 @@ async fn only_visible_host_names_read_their_own_instructions() -> TestResult {
     let root = base.join("ordinary");
     std::fs::create_dir_all(root.join("references"))?;
     std::fs::write(root.join("references/guide.md"), "Example guide")?;
+    std::fs::write(base.join("hidden/guide.md"), "Hidden guide")?;
     std::fs::write(root.join("oversize"), vec![b'x'; 1024 * 1024 + 1])?;
     std::fs::write(root.join("binary"), [0xff])?;
     #[cfg(unix)]
@@ -112,6 +113,7 @@ async fn only_visible_host_names_read_their_own_instructions() -> TestResult {
             step.insert(codex_skills_extension::ShowSettingsSkill);
         }
         let body = harness.render().await?;
+        assert!(!body.contains("- hidden"), "{body}");
         if pathless && matches!(session, HostOnly | V2) {
             assert!(body.contains("skills.read"), "{body}");
             assert!(!body.contains("### Skill roots"), "{body}");
@@ -148,6 +150,10 @@ async fn only_visible_host_names_read_their_own_instructions() -> TestResult {
             assert_eq!(specs(&tools), specs(&original));
             assert!(read(host).await.is_err());
             unavailable(call_tool(&tools, "list", list_host).await);
+            assert_eq!(
+                call_tool(&tools, "list", json!({})).await?["skills"],
+                json!([])
+            );
             continue;
         }
         if session == HostOnly {
@@ -157,16 +163,30 @@ async fn only_visible_host_names_read_their_own_instructions() -> TestResult {
         }
         let listed = call_tool(&tools, "list", list_host).await?;
         let entries = listed["skills"].as_array().unwrap();
+        assert!(entries.iter().all(|skill| skill["name"] != "hidden"));
+        assert_eq!(
+            read(json!({"package":"hidden"})).await?["contents"],
+            "hidden"
+        );
+        assert_eq!(
+            read(json!({"package":"hidden", "resource":"guide.md"})).await?["contents"],
+            "Hidden guide"
+        );
         let settings = entries
             .iter()
             .filter(|skill| skill["name"] == SETTINGS_SKILL_NAME)
             .map(|skill| skill["package"].as_str().unwrap())
             .collect::<Vec<_>>();
         if session == HostOnly {
+            assert_eq!(call_tool(&tools, "list", json!({})).await?, listed);
             assert_eq!(settings.len(), 2);
             assert_ne!(settings[0], settings[1]);
         } else {
             assert_eq!(settings, [SETTINGS_SKILL_NAME]);
+            assert_eq!(
+                read(json!({"package":SETTINGS_SKILL_NAME})).await?["contents"],
+                "user-settings"
+            );
         }
         assert_eq!(entries.len(), 6 + settings.len());
         assert!(!listed.to_string().contains(base.to_string_lossy().as_ref()));
@@ -272,7 +292,6 @@ async fn only_visible_host_names_read_their_own_instructions() -> TestResult {
         }
         for args in [
             json!({"package": "disabled"}),
-            json!({"package": "hidden"}),
             json!({"package": "repo"}),
             json!({"package": "r0/ordinary/SKILL.md"}),
             json!({"package": "write", "source": {"kind": "cloud"}}),
@@ -335,6 +354,25 @@ async fn host_list_filters_before_paging_and_returns_readable_packages() -> Test
     let tools = harness.tools(&harness.step_store).await;
     let cloud = call_tool(&tools, "list", json!({"authority":{"kind":"cloud"}})).await?;
     assert_eq!(cloud["skills"][0]["name"], "deploy:item-20");
+    // These plugins share a name but have distinct identities.
+    assert!(matches!(
+        call_tool(&tools, "list", json!({"plugin":"deploy"})).await,
+        Err(FunctionCallError::RespondToModel(message)) if message.contains("ambiguous")
+    ));
+    let page = call_tool(&tools, "list", json!({})).await?;
+    assert_eq!(page["skills"][0], cloud["skills"][0]);
+    let tail = call_tool(&tools, "list", json!({"cursor":page["next_cursor"]})).await?;
+    assert_eq!(tail["next_cursor"], Value::Null);
+    assert_eq!(tail["skills"].as_array().unwrap().len(), 3);
+    assert!(
+        call_tool(
+            &tools,
+            "list",
+            json!({"authority":{"kind":"host"}, "cursor":page["next_cursor"]})
+        )
+        .await
+        .is_err()
+    );
     let mut args = json!({"authority":{"kind":"host"}, "plugin":"deploy"});
     let first = call_tool(&tools, "list", args.clone()).await?;
     let packages = first["skills"]
@@ -361,6 +399,12 @@ async fn host_list_filters_before_paging_and_returns_readable_packages() -> Test
                 "description":"Instructions for item-20.", "main_resource":"SKILL.md"}],
             "warnings":[], "next_cursor":null,
         })
+    );
+    assert!(
+        tail["skills"]
+            .as_array()
+            .unwrap()
+            .contains(&second["skills"][0])
     );
     let read = call_tool(&tools, "read", json!({"package":package})).await?;
     assert_eq!(read["contents"], "item-20");
