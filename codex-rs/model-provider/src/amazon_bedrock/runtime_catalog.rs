@@ -62,21 +62,38 @@ pub(super) fn static_runtime_model_catalog() -> ModelsResponse {
     grok.priority = models.len() as i32;
     models.push(grok);
 
-    let mut claude_sonnet = bundled_model("claude-sonnet-5.5");
-    claude_sonnet.slug = "eu.anthropic.claude-sonnet-5-5".to_string();
-    claude_sonnet.display_name = "Claude Sonnet 5.5 (EU)".to_string();
-    claude_sonnet.visibility = ModelVisibility::List;
-    claude_sonnet.wire_api = Some(WireApi::Converse);
-    claude_sonnet.priority = models.len() as i32;
-    models.push(claude_sonnet);
-
-    let mut claude_opus = bundled_model("claude-opus-5.5");
-    claude_opus.slug = "eu.anthropic.claude-opus-5-5".to_string();
-    claude_opus.display_name = "Claude Opus 5.5 (EU)".to_string();
-    claude_opus.visibility = ModelVisibility::List;
-    claude_opus.wire_api = Some(WireApi::Converse);
-    claude_opus.priority = models.len() as i32;
-    models.push(claude_opus);
+    // Claude 5.6 has no EU inference profile, so the 5.5 models stay available for
+    // requests that must be processed in the EU.
+    for (bundled_slug, slug, display_name) in [
+        (
+            "claude-sonnet-5.6",
+            "global.anthropic.claude-sonnet-5-6",
+            "Claude Sonnet 5.6 (Global)",
+        ),
+        (
+            "claude-opus-5.6",
+            "global.anthropic.claude-opus-5-6",
+            "Claude Opus 5.6 (Global)",
+        ),
+        (
+            "claude-sonnet-5.5",
+            "eu.anthropic.claude-sonnet-5-5",
+            "Claude Sonnet 5.5 (EU)",
+        ),
+        (
+            "claude-opus-5.5",
+            "eu.anthropic.claude-opus-5-5",
+            "Claude Opus 5.5 (EU)",
+        ),
+    ] {
+        let mut claude = bundled_model(bundled_slug);
+        claude.slug = slug.to_string();
+        claude.display_name = display_name.to_string();
+        claude.visibility = ModelVisibility::List;
+        claude.wire_api = Some(WireApi::Converse);
+        claude.priority = models.len() as i32;
+        models.push(claude);
+    }
 
     normalize_bundled_bedrock_catalog(ModelsResponse { models }, BedrockEndpoint::Runtime)
 }

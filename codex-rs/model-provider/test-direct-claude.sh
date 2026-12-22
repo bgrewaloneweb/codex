@@ -26,14 +26,14 @@ done < "$script_dir/.local.env"
 : "${ANTHROPIC_API_KEY:?Set ANTHROPIC_API_KEY in model-provider/.local.env}"
 
 case "${1-}" in
-    --interactive) shift; set -- --model "${CLAUDE_MODEL:-claude-sonnet-5.5}" "$@" ;;
+    --interactive) shift; set -- --model "${CLAUDE_MODEL:-claude-sonnet-5.6}" "$@" ;;
     --resume)
         shift
         session_id=${1:?Provide a thread ID or --last after --resume}
         shift
-        set -- resume --model "${CLAUDE_MODEL:-claude-sonnet-5.5}" "$session_id" "$@"
+        set -- resume --model "${CLAUDE_MODEL:-claude-sonnet-5.6}" "$session_id" "$@"
         ;;
-    *) set -- exec --ignore-user-config --ephemeral --model "${CLAUDE_MODEL:-claude-sonnet-5.5}" \
+    *) set -- exec --ignore-user-config --ephemeral --model "${CLAUDE_MODEL:-claude-sonnet-5.6}" \
         "${1:-Reply with exactly: Claude connection successful}" ;;
 esac
 

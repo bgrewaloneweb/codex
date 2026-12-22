@@ -969,8 +969,8 @@ experimental_bearer_token = "anthropic-test-key"
     );
 
     for (model, provider) in [
-        ("claude-sonnet-5.5", "direct-anthropic"),
-        ("claude-opus-5.5", "direct-anthropic"),
+        ("claude-sonnet-5.6", "direct-anthropic"),
+        ("claude-opus-5.6", "direct-anthropic"),
         ("grok-4.7", "direct-xai"),
     ] {
         let request_id = mcp
@@ -1000,7 +1000,7 @@ async fn new_thread_starts_on_the_provider_of_its_default_model() -> Result<()> 
     std::fs::write(
         codex_home.path().join("config.toml"),
         r#"
-model = "claude-sonnet-5.5"
+model = "claude-sonnet-5.6"
 model_provider = "direct-xai"
 [model_providers.direct-xai]
 name = "xAI"
@@ -1023,7 +1023,7 @@ experimental_bearer_token = "anthropic-test-key"
         timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
     assert_eq!(
         (started.model.as_str(), started.model_provider.as_str()),
-        ("claude-sonnet-5.5", "direct-anthropic")
+        ("claude-sonnet-5.6", "direct-anthropic")
     );
     Ok(())
 }

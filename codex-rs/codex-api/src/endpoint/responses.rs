@@ -112,6 +112,12 @@ impl<T: HttpTransport> ResponsesClient<T> {
             on_encoded(encoded.shared_bytes());
             let mut headers = extra_headers;
             headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            if body.pointer("/thinking/block_binding").is_some() {
+                headers.insert(
+                    "anthropic-beta",
+                    HeaderValue::from_static(super::direct_anthropic::THINKING_BINDING_BETA),
+                );
+            }
             let response = self
                 .session
                 .stream_encoded_json_with(

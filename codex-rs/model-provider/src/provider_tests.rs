@@ -931,7 +931,7 @@ async fn direct_provider_manager_lists_its_own_models() {
     for (base, expected) in [
         (
             "https://api.anthropic.com/v1",
-            vec!["claude-sonnet-5.5", "claude-opus-5.5"],
+            vec!["claude-sonnet-5.6", "claude-opus-5.6"],
         ),
         ("https://api.x.ai/v1", vec!["grok-4.7"]),
     ] {

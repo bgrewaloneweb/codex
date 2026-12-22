@@ -539,14 +539,14 @@ async fn converse_client_sends_native_bedrock_request() -> Result<()> {
             "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]
         }))?,
     ]);
-    request.model = "eu.anthropic.claude-sonnet-5-5".to_string();
+    request.model = "global.anthropic.claude-sonnet-5-6".to_string();
     let _stream = client
         .stream_request_with_observer(request, ResponsesOptions::default(), |_| {})
         .await?;
     let requests = state.take_stream_requests();
     assert_path_ends_with(
         &requests,
-        "/model/eu.anthropic.claude-sonnet-5-5/converse-stream",
+        "/model/global.anthropic.claude-sonnet-5-6/converse-stream",
     );
     assert_eq!(
         requests[0].headers.get(http::header::ACCEPT).unwrap(),
@@ -559,6 +559,61 @@ async fn converse_client_sends_native_bedrock_request() -> Result<()> {
         "functions__read_file"
     );
     assert!(body.get("model").is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_anthropic_drops_mismatched_replayed_thinking() -> Result<()> {
+    let state = RecordingState::default();
+    let mut endpoint = provider("anthropic");
+    endpoint.base_url = "https://api.anthropic.com/v1".to_string();
+    let client = ResponsesClient::new(
+        RecordingTransport::new(state.clone()),
+        endpoint,
+        Arc::new(NoAuth),
+    );
+    let user: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]
+    }))?;
+    let thinking: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "reasoning", "summary": [],
+        "encrypted_content": "anthropic-messages-reasoning:{\"reasoningText\":{\"text\":\"considering\",\"signature\":\"signed\"}}",
+    }))?;
+    for input in [vec![user.clone()], vec![user.clone(), thinking, user]] {
+        let mut request = sampling_request(input);
+        request.model = "claude-opus-5.6".to_string();
+        let _stream = client
+            .stream_request(request, ResponsesOptions::default())
+            .await?;
+    }
+
+    let sent = state
+        .take_stream_requests()
+        .iter()
+        .map(|request| {
+            let body: Value = serde_json::from_slice(request_body_bytes(request))?;
+            let beta = request
+                .headers
+                .get("anthropic-beta")
+                .map(|value| value.to_str().map(str::to_string))
+                .transpose()?;
+            Ok((body["model"].clone(), body["thinking"].clone(), beta))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        sent,
+        vec![
+            (serde_json::json!("claude-opus-5-6"), Value::Null, None),
+            (
+                serde_json::json!("claude-opus-5-6"),
+                serde_json::json!({
+                    "type": "adaptive",
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                }),
+                Some("thinking-binding-controls-2026-08-01".to_string()),
+            ),
+        ]
+    );
     Ok(())
 }
 

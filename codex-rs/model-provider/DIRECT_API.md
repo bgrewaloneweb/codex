@@ -9,7 +9,7 @@ From `codex-rs`:
 ```sh
 sh model-provider/test-direct-grok.sh
 sh model-provider/test-direct-claude.sh
-CLAUDE_MODEL=claude-opus-5.5 sh model-provider/test-direct-claude.sh
+CLAUDE_MODEL=claude-opus-5.6 sh model-provider/test-direct-claude.sh
 ```
 
 You can pass a prompt as the first argument. By default, the scripts start separate,
@@ -21,7 +21,7 @@ An explicitly configured model catalog takes precedence over the bundled direct 
 
 ## Switching between Grok and Claude in one session
 
-When both keys are in `.local.env`, `/model` lists Grok 4.7 and Claude Sonnet and Opus 5.5
+When both keys are in `.local.env`, `/model` lists Grok 4.7 and Claude Sonnet and Opus 5.6
 together, whichever launcher you start with. Picking a model from the other provider
 switches the session to that provider from the next turn on; the conversation history
 carries over. The thread records the new provider, so resuming it later uses the provider

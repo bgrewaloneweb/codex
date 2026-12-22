@@ -15,6 +15,8 @@ const BEDROCK_REASONING: &str = "bedrock-converse-reasoning:";
 const DIRECT_SEARCH: &str = "anthropic-messages-web-search:";
 const DIRECT_CITATION: &str = "anthropic-messages-citation";
 const DIRECT_CITATION_TEXT: &str = "anthropic-messages-citation-text";
+/// Beta that accepts `thinking.block_binding`.
+pub(super) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 
 pub(super) fn prepare(
     request: &ResponsesApiRequest,
@@ -172,6 +174,9 @@ pub(super) fn prepare(
         }
     }
     let model = match request.model.as_str() {
+        "claude-sonnet-5.6" => "claude-sonnet-5-6",
+        "claude-opus-5.6" => "claude-opus-5-6",
+        // Saved threads and configs can still name the previous models.
         "claude-sonnet-5.5" => "claude-sonnet-5-5",
         "claude-opus-5.5" => "claude-opus-5-5",
         other => other,
@@ -186,6 +191,20 @@ pub(super) fn prepare(
             body["thinking"] = json!({"type":"adaptive"});
             body["output_config"] = json!({"effort":effort.as_str()});
         }
+    }
+    let replays_thinking = body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .any(|block| block["type"] == "thinking" || block["type"] == "redacted_thinking");
+    if replays_thinking {
+        // The tool list, instructions, and context can change during a thread, and Claude
+        // rejects reasoning whose signature no longer matches the prefix. Ask it to drop
+        // that reasoning instead. This needs the `THINKING_BINDING_BETA` header.
+        body["thinking"] =
+            json!({"type":"adaptive", "block_binding":{"prefix_mismatch_behavior":"drop_block"}});
     }
     if let Some(format) = request.text.as_ref().and_then(|text| text.format.as_ref()) {
         body["output_config"]["format"] = json!({"type": "json_schema", "schema": format.schema});
@@ -785,7 +804,7 @@ mod tests {
             _ => None,
         }));
         let request = ResponsesApiRequest {
-            model: "claude-sonnet-5.5".into(),
+            model: "claude-sonnet-5.6".into(),
             stream: true,
             service_tier: None,
             input,

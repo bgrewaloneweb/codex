@@ -140,7 +140,7 @@ fn bedrock_event_stream(events: &[(&str, serde_json::Value)]) -> anyhow::Result<
 async fn bedrock_runtime_switches_models_in_one_session() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
     const GPT: &str = "global.openai.gpt-6.2-sol";
-    const CLAUDE: &str = "eu.anthropic.claude-sonnet-5-5";
+    const CLAUDE: &str = "global.anthropic.claude-sonnet-5-6";
     const GROK: &str = "global.xai.grok-4.7";
     let server = start_mock_server().await;
     let base_url = format!("{}/openai/v1", server.uri());

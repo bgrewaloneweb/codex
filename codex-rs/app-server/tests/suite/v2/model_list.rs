@@ -65,7 +65,7 @@ base_url = "https://api.anthropic.com/v1"
     for (provider, expected) in [
         (
             "direct-anthropic",
-            vec!["claude-sonnet-5.5", "claude-opus-5.5"],
+            vec!["claude-sonnet-5.6", "claude-opus-5.6"],
         ),
         ("direct-xai", vec!["grok-4.7"]),
     ] {
@@ -127,13 +127,13 @@ env_key = "CODEX_MODEL_LIST_TEST_UNSET_KEY"
             .collect::<Vec<_>>(),
         [
             ("grok-4.7", true),
-            ("claude-sonnet-5.5", false),
-            ("claude-opus-5.5", false),
+            ("claude-sonnet-5.6", false),
+            ("claude-opus-5.6", false),
         ]
     );
     assert_eq!(
         response.data[1].description,
-        "Claude Sonnet 5.5 via the Anthropic API"
+        "Claude Sonnet 5.6 via the Anthropic API"
     );
     Ok(())
 }

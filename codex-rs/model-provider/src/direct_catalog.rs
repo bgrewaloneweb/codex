@@ -52,7 +52,7 @@ pub(crate) fn preferred_model(base_url: &str) -> Option<&'static str> {
     let url = url::Url::parse(base_url).ok()?;
     let host = url.host_str()?;
     if host == "api.anthropic.com" {
-        Some("claude-sonnet-5.5")
+        Some("claude-sonnet-5.6")
     } else if host == "api.x.ai" || host.ends_with(".api.x.ai") {
         Some("grok-4.7")
     } else {
@@ -64,7 +64,7 @@ pub(crate) fn catalog(base_url: &str) -> Option<ModelsResponse> {
     let url = url::Url::parse(base_url).ok()?;
     let host = url.host_str()?;
     let slugs: &[&str] = if host == "api.anthropic.com" {
-        &["claude-sonnet-5.5", "claude-opus-5.5"]
+        &["claude-sonnet-5.6", "claude-opus-5.6"]
     } else if host == "api.x.ai" || host.ends_with(".api.x.ai") {
         &["grok-4.7"]
     } else {
@@ -111,7 +111,7 @@ mod tests {
                 .iter()
                 .map(|model| model.slug.as_str())
                 .collect::<Vec<_>>(),
-            ["claude-sonnet-5.5", "claude-opus-5.5"]
+            ["claude-sonnet-5.6", "claude-opus-5.6"]
         );
         let grok = catalog("https://api.x.ai/v1").unwrap();
         assert_eq!(grok.models[0].slug, "grok-4.7");

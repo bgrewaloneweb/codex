@@ -55,14 +55,14 @@ async fn models_route_to_the_provider_that_serves_them() {
 
     let provider_id = |model: &str| routes.resolve(model).map(|route| route.id.to_string());
     assert_eq!(provider_id("grok-4.7").as_deref(), Some(XAI));
-    assert_eq!(provider_id("claude-sonnet-5.5").as_deref(), Some(ANTHROPIC));
-    assert_eq!(provider_id("claude-opus-5.5").as_deref(), Some(ANTHROPIC));
+    assert_eq!(provider_id("claude-sonnet-5.6").as_deref(), Some(ANTHROPIC));
+    assert_eq!(provider_id("claude-opus-5.6").as_deref(), Some(ANTHROPIC));
     // Unknown models stay with the session's own provider.
     assert_eq!(provider_id("some-other-model").as_deref(), Some(XAI));
 
-    assert!(routes.provider_changes("grok-4.7", "claude-sonnet-5.5"));
-    assert!(routes.provider_changes("claude-opus-5.5", "grok-4.7"));
-    assert!(!routes.provider_changes("claude-sonnet-5.5", "claude-opus-5.5"));
+    assert!(routes.provider_changes("grok-4.7", "claude-sonnet-5.6"));
+    assert!(routes.provider_changes("claude-opus-5.6", "grok-4.7"));
+    assert!(!routes.provider_changes("claude-sonnet-5.6", "claude-opus-5.6"));
 }
 
 #[tokio::test]
@@ -71,10 +71,10 @@ async fn providers_without_a_credential_are_not_offered() {
     let routes = routes_for(&config);
 
     assert_eq!(
-        routes.resolve("claude-sonnet-5.5").map(|route| route.id),
+        routes.resolve("claude-sonnet-5.6").map(|route| route.id),
         Some(XAI)
     );
-    assert!(!routes.provider_changes("grok-4.7", "claude-sonnet-5.5"));
+    assert!(!routes.provider_changes("grok-4.7", "claude-sonnet-5.6"));
 }
 
 #[tokio::test]
@@ -96,7 +96,7 @@ async fn selecting_a_model_moves_the_session_to_its_provider_and_back() {
         routes.apply(configuration);
     };
 
-    select(&mut configuration, "claude-sonnet-5.5");
+    select(&mut configuration, "claude-sonnet-5.6");
     assert_eq!(
         configuration.provider.info().base_url.as_deref(),
         Some("https://api.anthropic.com/v1")
@@ -136,16 +136,16 @@ async fn session_catalog_describes_models_of_every_route() {
         listed,
         [
             ("grok-4.7".to_string(), true),
-            ("claude-sonnet-5.5".to_string(), false),
-            ("claude-opus-5.5".to_string(), false),
+            ("claude-sonnet-5.6".to_string(), false),
+            ("claude-opus-5.6".to_string(), false),
         ]
     );
 
     let claude = manager
-        .get_model_info("claude-sonnet-5.5", &config.to_models_manager_config())
+        .get_model_info("claude-sonnet-5.6", &config.to_models_manager_config())
         .await;
     assert_eq!(
         claude.model.description.as_deref(),
-        Some("Claude Sonnet 5.5 via the Anthropic API")
+        Some("Claude Sonnet 5.6 via the Anthropic API")
     );
 }

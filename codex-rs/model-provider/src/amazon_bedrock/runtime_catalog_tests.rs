@@ -63,11 +63,21 @@ fn runtime_catalog_includes_supported_cross_region_models_in_priority_order() {
             ),
             ("global.xai.grok-4.7", "Grok 4.7 (Global)", 22),
             (
-                "eu.anthropic.claude-sonnet-5-5",
-                "Claude Sonnet 5.5 (EU)",
+                "global.anthropic.claude-sonnet-5-6",
+                "Claude Sonnet 5.6 (Global)",
                 23
             ),
-            ("eu.anthropic.claude-opus-5-5", "Claude Opus 5.5 (EU)", 24),
+            (
+                "global.anthropic.claude-opus-5-6",
+                "Claude Opus 5.6 (Global)",
+                24
+            ),
+            (
+                "eu.anthropic.claude-sonnet-5-5",
+                "Claude Sonnet 5.5 (EU)",
+                25
+            ),
+            ("eu.anthropic.claude-opus-5-5", "Claude Opus 5.5 (EU)", 26),
         ]
     );
 }
@@ -149,25 +159,19 @@ fn runtime_catalog_includes_grok_4_7() {
 
 #[test]
 fn claude_models_use_converse() {
-    let catalog = static_runtime_model_catalog();
-
-    let sonnet: &codex_protocol::openai_models::ModelInfo = catalog
-        .models
-        .iter()
-        .find(|model| model.slug == "eu.anthropic.claude-sonnet-5-5")
-        .expect("Claude Sonnet should appear in the runtime catalog");
-
     assert_eq!(
-        sonnet.wire_api,
-        Some(codex_protocol::openai_models::WireApi::Converse)
-    );
-    let opus = catalog
-        .models
-        .iter()
-        .find(|model| model.slug == "eu.anthropic.claude-opus-5-5")
-        .expect("Claude Opus should appear in the runtime catalog");
-    assert_eq!(
-        opus.wire_api,
-        Some(codex_protocol::openai_models::WireApi::Converse)
+        static_runtime_model_catalog()
+            .models
+            .iter()
+            .filter(|model| model.slug.contains(".anthropic."))
+            .map(|model| (model.slug.as_str(), model.wire_api))
+            .collect::<Vec<_>>(),
+        [
+            "global.anthropic.claude-sonnet-5-6",
+            "global.anthropic.claude-opus-5-6",
+            "eu.anthropic.claude-sonnet-5-5",
+            "eu.anthropic.claude-opus-5-5",
+        ]
+        .map(|slug| (slug, Some(codex_protocol::openai_models::WireApi::Converse)))
     );
 }
