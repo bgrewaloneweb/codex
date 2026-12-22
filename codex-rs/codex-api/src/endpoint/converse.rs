@@ -358,8 +358,23 @@ pub(super) fn mapped_tool(
         })
     } else {
         let mut item = assistant_tool(&identity.name, call_id, arguments);
-        if let ResponseItem::FunctionCall { namespace, .. } = &mut item {
+        if let ResponseItem::FunctionCall {
+            namespace,
+            encrypted_function_args,
+            ..
+        } = &mut item
+        {
             *namespace = identity.namespace.clone();
+            // Converse and Anthropic deliver tool arguments as plaintext. Mark
+            // collaboration messages accordingly for Codex's agent router.
+            if namespace.as_deref() == Some("collaboration")
+                && matches!(
+                    identity.name.as_str(),
+                    "spawn_agent" | "send_message" | "followup_task"
+                )
+            {
+                *encrypted_function_args = Some(Vec::new());
+            }
         }
         Ok(item)
     }
@@ -1053,7 +1068,11 @@ pub(crate) fn convert_messages(items: &[ResponseItem]) -> Result<Vec<Value>, Str
                 encrypted_function_args,
                 ..
             } => {
-                if encrypted_content.is_some() || encrypted_function_args.is_some() {
+                if encrypted_content.is_some()
+                    || encrypted_function_args
+                        .as_ref()
+                        .is_some_and(|fields| !fields.is_empty())
+                {
                     return Err(
                         "encrypted function calls are not supported by Converse".to_string()
                     );
